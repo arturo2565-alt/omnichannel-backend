@@ -135,7 +135,7 @@ function grant(
 }
 
 function clauses(statement: string): string[] {
-  return fold(statement).split(/[.;\n]+/).map((item) => item.trim()).filter(Boolean);
+  return statement.split(/[.;\n]+/).map((item) => fold(item)).filter(Boolean);
 }
 
 function clauseLevels(clause: string): { levels: SeverityLevel[]; ambiguous: boolean } {
@@ -182,6 +182,7 @@ function mentionedLines(clause: string, parts: readonly string[]): number[] {
 function declaredReplacement(statement: string, part: string): string | null {
   const side = sideOf(part);
   if (!side || !statement.trim()) return null;
+  if (fold(statement).includes(fold(part))) return null;
   const other = side === 'derecha' ? 'izquierda' : 'derecha';
   const match = part.match(/\b(derecha|izquierda)\b/iu);
   if (!match || match.index == null) return null;

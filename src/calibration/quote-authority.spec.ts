@@ -85,6 +85,27 @@ describe('CAL-027 quote authority', () => {
     ]);
   });
 
+  it('keeps both declared sides and the level of each line', () => {
+    const result = applyQuoteAuthority({
+      lineItems: [
+        line('Puerta trasera derecha', 4400, 'L1'),
+        line('Puerta trasera izquierda', 4400, 'L2'),
+      ],
+      visualObservations: [],
+      severity: null,
+      operatorStatement: 'Puerta trasera derecha\nDaño medio fuerte\nPuerta trasera izquierda\nDaño medio leve',
+    });
+    expect(result.lineItems).toEqual([
+      expect.objectContaining({ part: 'Puerta trasera derecha' }),
+      expect.objectContaining({ part: 'Puerta trasera izquierda' }),
+    ]);
+    expect(result.severity).toEqual([
+      { lineId: 'L1', assessment: 'human_declaration', level: 'medio_fuerte' },
+      { lineId: 'L2', assessment: 'human_declaration', level: 'medio_leve' },
+    ]);
+    expect(String(result.visualObservations)).not.toContain('sin clasificación');
+  });
+
   it('leaves an ambiguous expression unclassified', () => {
     const result = applyQuoteAuthority({
       lineItems: [line('salpicadera trasera derecha')],

@@ -59,6 +59,7 @@ export type IntakePreview = {
   conditions: string[];
   service: IntakeDraft['service'];
   gaps: string[];
+  notes: string[];
   sourceKey: string;
   reviewToken: string;
   photoCount: number;
@@ -639,6 +640,7 @@ function previewOf(
     conditions: draft.conditions,
     service: draft.service,
     gaps: draft.gaps,
+    notes: draft.notes,
     sourceKey: draft.sourceKey,
     reviewToken: reviewTokenOf(draft, prepared.photoShas),
     photoCount: prepared.images.length,

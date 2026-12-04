@@ -44,24 +44,71 @@ const PARTS = [
   'parrilla',
   'defensa',
   'fascia',
+  'ambos rines traseros',
+  'ambos rines delanteros',
+  'ambos rines',
+  'rines traseros',
+  'rines delanteros',
+  'rin trasero izquierdo',
+  'rin trasero derecho',
+  'rin delantero izquierdo',
+  'rin delantero derecho',
+  'rueda trasera izquierda',
+  'rueda trasera derecha',
+  'rueda delantera izquierda',
+  'rueda delantera derecha',
+  'ruedas traseras',
+  'ruedas delanteras',
+  'rines',
+  'ruedas',
+  'rin',
+  'rueda',
 ].sort((left, right) => right.length - left.length);
 
 const TREATMENTS: Array<{ pattern: RegExp; treatment: IntakeTreatment }> = [
   { pattern: /reemplazo y pintura|cambio y pintura/, treatment: 'replace_paint' },
-  { pattern: /reparaci[oó]n y pintura/, treatment: 'repair_paint' },
+  { pattern: /reparacion y pintura/, treatment: 'repair_paint' },
+  { pattern: /restauracion y pintura/, treatment: 'paint' },
   { pattern: /montaje y pintura/, treatment: 'mount_and_paint' },
   { pattern: /reemplazo|cambio de pieza/, treatment: 'replace' },
   { pattern: /pintura/, treatment: 'paint' },
-  { pattern: /reparaci[oó]n|hojalater[ií]a/, treatment: 'repair_paint' },
+  { pattern: /reparacion|hojalateria/, treatment: 'repair_paint' },
 ];
 
 const LEVELS: Array<{ pattern: RegExp; level: IntakeSeverity }> = [
-  { pattern: /da[nñ]o medio[\s-]+leve/, level: 'medio_leve' },
-  { pattern: /da[nñ]o medio[\s-]+fuerte/, level: 'medio_fuerte' },
-  { pattern: /da[nñ]o leve/, level: 'leve' },
-  { pattern: /da[nñ]o fuerte/, level: 'fuerte' },
-  { pattern: /da[nñ]o medio/, level: 'medio' },
+  { pattern: /(?<![a-z])(?:dano\s+)?medio[\s-]+leve(?![a-z])/, level: 'medio_leve' },
+  { pattern: /(?<![a-z])(?:dano\s+)?medio[\s-]+fuerte(?![a-z])/, level: 'medio_fuerte' },
+  { pattern: /(?<![a-z])(?:dano\s+)?fuerte(?![a-z])/, level: 'fuerte' },
+  { pattern: /(?<![a-z])(?:dano\s+)?leve(?![a-z])/, level: 'leve' },
+  { pattern: /(?<![a-z])(?:dano\s+)?medio(?![a-z-])/, level: 'medio' },
 ];
+
+const MAKES: Array<{ name: string; label: string }> = [
+  ['volkswagen', 'Volkswagen'],
+  ['chevrolet', 'Chevrolet'],
+  ['mitsubishi', 'Mitsubishi'],
+  ['mercedes', 'Mercedes'],
+  ['nissan', 'Nissan'],
+  ['toyota', 'Toyota'],
+  ['honda', 'Honda'],
+  ['mazda', 'Mazda'],
+  ['dodge', 'Dodge'],
+  ['ford', 'Ford'],
+  ['audi', 'Audi'],
+  ['bmw', 'BMW'],
+  ['kia', 'Kia'],
+  ['hyundai', 'Hyundai'],
+  ['seat', 'Seat'],
+  ['jeep', 'Jeep'],
+  ['mg', 'MG'],
+  ['vw', 'Volkswagen'],
+].map(([name, label]) => ({ name, label })).sort((left, right) => right.name.length - left.name.length);
+
+const VEHICLE_COLORS = new Set([
+  'blanco', 'negro', 'rojo', 'azul', 'gris', 'plata', 'plateado', 'verde', 'amarillo',
+  'naranja', 'cafe', 'beige', 'dorado', 'vino', 'guinda', 'grafito', 'marfil', 'cobre',
+  'bronce', 'tinto', 'arena', 'crema', 'hueso',
+]);
 
 export const INTAKE_TREATMENTS = ['repair_paint', 'paint', 'replace_paint', 'replace', 'mount_and_paint'] as const;
 export const INTAKE_SEVERITIES = ['leve', 'medio_leve', 'medio', 'medio_fuerte', 'fuerte'] as const;
@@ -97,6 +144,7 @@ export type IntakeDraft = {
   conditions: string[];
   service: IntakeService | null;
   gaps: string[];
+  notes: string[];
   sourceKey: string;
 };
 
@@ -123,31 +171,39 @@ const AUTHORITY = new Set([
 
 export function extractHumanIntake(text: string, photoCount: number, photoMark: string): IntakeDraft {
   const gaps: string[] = [];
-  if (EMAIL.test(text) || PHONE.test(text)) {
+  const notes: string[] = [];
+  const body = quoteBody(text);
+  if (EMAIL.test(body) || PHONE.test(body)) {
     return emptyDraft(photoMark, ['dato_personal']);
   }
-  const vehicle = readVehicle(text);
-  const colors = readColors(text);
-  const lines = readLines(text, gaps);
-  const declaredTotal = readTotal(text);
-  const conditions = readConditions(text);
-  const service = readService(text, colors.requested);
-  const channel = chooseChannel(text, lines.length, photoCount, service);
+  const read = readVehicle(body, notes);
+  if (read.conflict) gaps.push('vehiculo_contradictorio');
+  const colors = readColors(body, read.color, read.colorConflict, notes);
+  if (colors.conflict) gaps.push('color_contradictorio');
+  const lines = readLines(body, gaps, notes);
+  const declaredTotal = readTotal(body);
+  if (declaredTotal.conflict) {
+    gaps.push('total_distinto');
+    notes.push('Hay dos totales declarados distintos. Corrige el total antes de registrar.');
+  }
+  const conditions = readConditions(body);
+  const service = readService(body, colors.colors.requested);
+  const channel = chooseChannel(body, lines.length, photoCount, service);
   if (channel === 'ambiguous') gaps.push('canal_ambiguo');
-  const totalMxn = resolveTotal(lines, declaredTotal, service != null, gaps);
+  const totalMxn = declaredTotal.conflict ? null : resolveTotal(lines, declaredTotal.value, service != null, gaps, notes);
   if (lines.length === 0 && service == null) gaps.push('extraccion_insuficiente');
-  if (lines.some((line) => line.treatment == null)) gaps.push('sin_tratamiento');
   const draft: IntakeDraft = {
     origin: HUMAN_INTAKE_ORIGIN,
     channel: channel === 'ambiguous' ? (photoCount > 0 ? 'af' : 'rq') : channel,
-    vehicle,
-    colors,
+    vehicle: read.vehicle,
+    colors: colors.colors,
     lines: lines.filter((line): line is IntakeLine => line.treatment != null && line.priceMxn != null),
     totalMxn,
     conditions,
     service,
     gaps: unique(gaps),
-    sourceKey: sourceKey(text, photoMark),
+    notes,
+    sourceKey: sourceKey(body, photoMark),
   };
   if (channel === 'ambiguous') draft.gaps = unique([...draft.gaps, 'canal_ambiguo']);
   return draft;
@@ -162,7 +218,10 @@ export function applyIntakeCorrections(draft: IntakeDraft, corrections: IntakeCo
     lines: draft.lines.map((line) => ({ ...line })),
     conditions: [...draft.conditions],
     gaps: draft.gaps.filter((gap) => gap !== 'canal_ambiguo' && gap !== 'total_distinto' && gap !== 'total_no_declarado'),
+    notes: [...(draft.notes ?? [])],
   };
+  if (corrections.vehicle) next.gaps = next.gaps.filter((gap) => gap !== 'vehiculo_contradictorio');
+  if (corrections.colors) next.gaps = next.gaps.filter((gap) => gap !== 'color_contradictorio');
   if (corrections.channel) next.channel = corrections.channel;
   if (corrections.service) next.service = corrections.service;
   if (corrections.vehicle) {
@@ -206,6 +265,16 @@ export function applyIntakeCorrections(draft: IntakeDraft, corrections: IntakeCo
   if (next.channel === 'cq' && (next.totalMxn == null || next.totalMxn < 1)) next.gaps = unique([...next.gaps, 'total_no_declarado']);
   if (next.lines.length === 0 && next.service == null && next.channel !== 'cq') {
     next.gaps = unique([...next.gaps, 'extraccion_insuficiente']);
+  }
+  next.notes = (next.notes ?? []).filter((note) => {
+    if ((note.startsWith('El total declarado') || note.startsWith('Hay dos totales')) && !next.gaps.includes('total_distinto')) return false;
+    if (note.startsWith('Hay dos declaraciones') && !next.gaps.includes('vehiculo_contradictorio')) return false;
+    if (note.startsWith('Hay dos colores') && !next.gaps.includes('color_contradictorio')) return false;
+    if (note.startsWith('El tratamiento') && !next.gaps.includes('tratamiento_incompatible')) return false;
+    return true;
+  });
+  if (next.gaps.includes('total_distinto') && next.totalMxn != null && !next.notes.some((note) => note.startsWith('El total declarado'))) {
+    next.notes.push(totalNote(next.totalMxn, sum));
   }
   return next;
 }
@@ -281,18 +350,123 @@ export class IntakeExtractError extends Error {
   }
 }
 
-function readVehicle(text: string): IntakeDraft['vehicle'] {
+function quoteBody(text: string): string {
+  return text.split(/\n/).map((raw) => {
+    const plain = raw
+      .replace(/[\u200e\u200f\ufeff]/g, '')
+      .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, '')
+      .replace(/[*_~]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return plain
+      .replace(/^\[[^[\]]{1,90}\]\s*/, '')
+      .replace(/^\+\d[\d\s().-]{6,}\d\s*:\s*/, '')
+      .replace(/^Autofix\s*:\s*/i, '')
+      .trim();
+  }).filter(Boolean).join('\n');
+}
+
+function readVehicle(text: string, notes: string[]): { vehicle: IntakeDraft['vehicle']; color: string | null; conflict: boolean; colorConflict: boolean } {
   const labeled = (name: string) => new RegExp(`^${name}\\s*:\\s*(.+)$`, 'im').exec(text)?.[1]?.trim() ?? null;
-  const yearText = labeled('a[nñ]o');
-  const year = yearText && /^\d{4}$/.test(yearText) ? Number(yearText) : null;
-  const vehicleLine = labeled('veh[ií]culo');
-  const model = labeled('modelo') ?? (vehicleLine ? vehicleLine.replace(/\b(?:19|20)\d{2}\b/g, '').trim() || null : null);
+  const yearText = labeled('a(?:n|ñ)o');
+  const labeledYear = yearText && /^\d{4}$/.test(yearText) ? Number(yearText) : null;
+  const vehicleLine = labeled('veh(?:i|í)culo');
+  const labeledModel = labeled('modelo') ?? (vehicleLine ? vehicleLine.replace(/\b(?:19|20)\d{2}\b/g, '').trim() || null : null);
+  const naturals = text.split(/\n/).flatMap((line) => {
+    if (/^(?:marca|modelo|ano|version|vehiculo|color)\b/.test(fold(line))) return [];
+    const found = naturalVehicle(line);
+    if (!found) return [];
+    if (/se observa/.test(fold(line))) found.color = null;
+    return [found];
+  });
+  const make = agree(naturals.map((item) => item.make), labeled('marca'));
+  const model = agree(naturals.map((item) => item.model), labeledModel);
+  const yearValues = naturals.map((item) => item.year);
+  const yearConflict = conflictingNumbers([labeledYear, ...yearValues]);
+  const variant = agreeVariant([labeled('versi(?:o|ó)n'), ...naturals.map((item) => item.variant)]);
+  const color = agree(naturals.map((item) => item.color), null);
+  const conflict = make.conflict || model.conflict || yearConflict || variant.conflict;
+  if (conflict) notes.push('Hay dos declaraciones distintas del vehículo. Corrige marca, modelo, año o versión antes de registrar.');
   return {
-    make: labeled('marca'),
-    model,
-    year: year ?? yearIn(vehicleLine),
-    variant: labeled('versi[oó]n'),
+    vehicle: {
+      make: make.conflict ? null : make.value,
+      model: model.conflict ? null : model.value,
+      year: yearConflict ? null : labeledYear ?? yearValues.find((item) => item != null) ?? yearIn(vehicleLine),
+      variant: variant.conflict ? null : variant.value,
+    },
+    color: color.conflict ? null : color.value,
+    conflict,
+    colorConflict: color.conflict,
   };
+}
+
+function naturalVehicle(line: string): { make: string | null; model: string | null; year: number | null; variant: string | null; color: string | null } | null {
+  const tokens = line.match(/[0-9A-Za-zÁÉÍÓÚÜÑáéíóúüñ.]+/g) ?? [];
+  const index = tokens.findIndex((token) => MAKES.some((make) => fold(token) === make.name));
+  if (index < 0) return null;
+  const make = MAKES.find((item) => fold(tokens[index]) === item.name);
+  if (!make) return null;
+  const modelTokens: string[] = [];
+  const variantTokens: string[] = [];
+  let year: number | null = null;
+  let color: string | null = null;
+  let modelClosed = false;
+  for (const token of tokens.slice(index + 1)) {
+    const folded = fold(token);
+    if (folded === 'ano' || folded === 'color' || folded === 'exterior' || folded === 'version' || folded === 'modelo') continue;
+    if (PARTS.includes(folded) || folded === 'dano' || folded === 'reparacion' || folded === 'pintura') break;
+    if (/^(?:19|20)\d{2}$/.test(token)) {
+      year = Number(token);
+      modelClosed = true;
+      continue;
+    }
+    if (VEHICLE_COLORS.has(folded)) {
+      color = folded;
+      modelClosed = true;
+      continue;
+    }
+    if (!modelClosed) {
+      modelTokens.push(token);
+      if (looksLikeVariant(token) && modelTokens.length > 1) {
+        variantTokens.push(modelTokens.pop() as string);
+        modelClosed = true;
+      }
+      continue;
+    }
+    if (looksLikeVariant(token)) variantTokens.push(token);
+  }
+  if (modelTokens.length === 0 && year == null && variantTokens.length === 0 && color == null) return null;
+  return {
+    make: make.label,
+    model: modelTokens.join(' ') || null,
+    year,
+    variant: variantTokens.join(' ') || null,
+    color,
+  };
+}
+
+function looksLikeVariant(token: string): boolean {
+  return /\d/.test(token) || /^[a-z]\d/i.test(token);
+}
+
+function agree(values: Array<string | null>, labeled: string | null): { value: string | null; conflict: boolean } {
+  const present = [labeled, ...values].filter((item): item is string => Boolean(item?.trim()));
+  const keys = new Set(present.map((item) => fold(item)));
+  if (keys.size > 1) return { value: null, conflict: true };
+  return { value: present[0] ?? null, conflict: false };
+}
+
+function agreeVariant(values: Array<string | null>): { value: string | null; conflict: boolean } {
+  const sets = values.filter((item): item is string => Boolean(item?.trim())).map((item) => item.split(/\s+/));
+  if (sets.length === 0) return { value: null, conflict: false };
+  const longest = sets.reduce((left, right) => (left.length >= right.length ? left : right));
+  const conflict = sets.some((set) => set.some((token) => !longest.some((item) => fold(item) === fold(token))));
+  return { value: conflict ? null : longest.join(' '), conflict };
+}
+
+function conflictingNumbers(values: Array<number | null>): boolean {
+  const present = values.filter((item): item is number => item != null);
+  return new Set(present).size > 1;
 }
 
 function yearIn(value: string | null): number | null {
@@ -300,36 +474,59 @@ function yearIn(value: string | null): number | null {
   return match ? Number(match[1]) : null;
 }
 
-function readColors(text: string): IntakeDraft['colors'] {
+function readColors(text: string, vehicleColor: string | null, vehicleColorConflict: boolean, notes: string[]): { colors: IntakeDraft['colors']; conflict: boolean } {
   const reading = interpretColorStatement(text);
-  const exterior = reading?.exteriorColor?.toLocaleLowerCase('es-MX') ?? null;
-  const source = reading?.exteriorProvenance === 'human_declaration' || reading?.exteriorProvenance === 'visual_inference'
+  const spokenSource = reading?.exteriorProvenance === 'human_declaration' || reading?.exteriorProvenance === 'visual_inference'
     ? reading.exteriorProvenance
     : null;
+  const spoken = spokenSource ? reading?.exteriorColor?.toLocaleLowerCase('es-MX') ?? null : null;
+  const requested = reading?.requestedProvenance === 'human_declaration' ? reading.requestedColor?.toLocaleLowerCase('es-MX') ?? null : null;
+  const labeled = /(?:^|\n)\s*color exterior\s*:\s*([^\n]+)/i.exec(text)?.[1]?.trim().split(/\s+/).at(-1) ?? null;
+  const labeledColor = labeled && VEHICLE_COLORS.has(fold(labeled)) ? fold(labeled) : null;
+  const conflict = vehicleColorConflict
+    || Boolean(vehicleColor && labeledColor && fold(vehicleColor) !== labeledColor)
+    || Boolean(vehicleColor && spoken && fold(vehicleColor) !== fold(spoken))
+    || Boolean(labeledColor && spoken && labeledColor !== fold(spoken));
+  if (conflict) notes.push('Hay dos colores declarados. Corrige el color exterior antes de registrar.');
+  const exterior = conflict ? null : vehicleColor ?? spoken;
+  const source = exterior ? (vehicleColor ? 'human_declaration' : spokenSource) : null;
   return {
-    exterior: source ? exterior : null,
-    exteriorSource: source && exterior ? source : null,
-    requested: reading?.requestedProvenance === 'human_declaration' ? reading.requestedColor?.toLocaleLowerCase('es-MX') ?? null : null,
+    colors: {
+      exterior,
+      exteriorSource: source && exterior ? source : null,
+      requested,
+    },
+    conflict,
   };
 }
 
-function readLines(text: string, gaps: string[]): IntakeLine[] {
+function readLines(text: string, gaps: string[], notes: string[]): IntakeLine[] {
   type Block = {
     part: string;
     treatment: IntakeTreatment | null;
     severity: IntakeSeverity | null;
     severitySource: 'human_declaration' | 'visual_inference' | null;
     priceMxn: number | null;
+    raw: string;
   };
   const blocks: Block[] = [];
   let current: Block | null = null;
+  const close = () => {
+    if (!current) return;
+    blocks.push(current);
+    current = null;
+  };
   for (const raw of text.split(/\n/)) {
     const line = raw.trim();
-    if (!line || /^total\b/i.test(line) || /^(marca|modelo|a[nñ]o|versi[oó]n|veh[ií]culo|color)\b/i.test(line)) continue;
+    if (!line || /^(?:marca|modelo|ano|version|vehiculo|color)\b/.test(fold(line))) continue;
+    if (/^total\b/i.test(line) || isCondition(line)) {
+      close();
+      continue;
+    }
     const part = matchPart(line);
     if (part) {
-      if (current) blocks.push(current);
-      current = { part, treatment: treatmentOf(line), severity: null, severitySource: null, priceMxn: priceOf(line) };
+      close();
+      current = { part, treatment: treatmentOf(line), severity: null, severitySource: null, priceMxn: priceOf(line), raw: line };
       const severity = severityOf(line);
       if (severity) {
         current.severity = severity.level;
@@ -337,7 +534,9 @@ function readLines(text: string, gaps: string[]): IntakeLine[] {
       }
       continue;
     }
+    if (/\d{1,2}:\d{2}/.test(line) && priceOf(line) == null && naturalVehicle(line) == null) continue;
     if (!current) continue;
+    current.raw = `${current.raw}\n${line}`;
     const treatment = treatmentOf(line);
     const severity = severityOf(line);
     const price = priceOf(line);
@@ -349,11 +548,18 @@ function readLines(text: string, gaps: string[]): IntakeLine[] {
     if (price != null && current.priceMxn == null) current.priceMxn = price;
     if (price != null && /\./.test(line) && !/^total\b/i.test(line)) gaps.push('precio_no_entero');
   }
-  if (current) blocks.push(current);
+  close();
   const complete: IntakeLine[] = [];
   for (const block of blocks) {
     if (block.priceMxn == null) gaps.push('sin_precio');
-    if (block.treatment == null) gaps.push('sin_tratamiento');
+    if (block.treatment == null) {
+      if (unmappedTreatment(block.raw)) {
+        gaps.push('tratamiento_incompatible');
+        notes.push(`El tratamiento de ${block.part} no corresponde a reparación, pintura, reemplazo ni montaje. Corrígelo antes de registrar.`);
+      } else {
+        gaps.push('sin_tratamiento');
+      }
+    }
     if (block.treatment != null && block.priceMxn != null) {
       complete.push({
         part: block.part,
@@ -367,10 +573,14 @@ function readLines(text: string, gaps: string[]): IntakeLine[] {
   return complete;
 }
 
-function readTotal(text: string): number | null {
-  const match = /total(?:\s+cotizado)?\s*:?\s*\$?\s*(\d{1,3}(?:,\d{3})+|\d+)/i.exec(text);
-  if (!match) return null;
-  return Number(match[1].replace(/,/g, ''));
+function readTotal(text: string): { value: number | null; conflict: boolean } {
+  const matches = [...text.matchAll(/(?:^|\n)\s*total(?:\s+(?:estimado|cotizado|mxn))?(?:\s+mxn)?\s*:?\s*\$?\s*(\d{1,3}(?:,\d{3})+|\d{3,6})(?:\s*mxn)?/gi)];
+  const values = matches
+    .map((match) => Number(match[1].replace(/,/g, '')))
+    .filter((value) => Number.isInteger(value) && value > 0);
+  if (values.length === 0) return { value: null, conflict: false };
+  if (values.some((value) => value !== values[0])) return { value: null, conflict: true };
+  return { value: values[0], conflict: false };
 }
 
 function resolveTotal(
@@ -378,6 +588,7 @@ function resolveTotal(
   declared: number | null,
   commercial: boolean,
   gaps: string[],
+  notes: string[],
 ): number | null {
   const prices = lines.map((line) => line.priceMxn).filter((price): price is number => price != null);
   const sum = prices.reduce((total, price) => total + price, 0);
@@ -390,15 +601,35 @@ function resolveTotal(
     if (prices.length > 1) gaps.push('total_no_declarado');
     return prices.length > 0 ? sum : null;
   }
-  if (prices.length > 0 && declared !== sum) gaps.push('total_distinto');
+  if (prices.length > 0 && declared !== sum) {
+    gaps.push('total_distinto');
+    notes.push(totalNote(declared, sum));
+  }
   return declared;
 }
 
+function totalNote(declared: number, sum: number): string {
+  const difference = Math.abs(declared - sum);
+  return `El total declarado ${money(declared)} no coincide con la suma de las partidas ${money(sum)}. La diferencia es ${money(difference)}.`;
+}
+
+function money(value: number): string {
+  return `$${value.toLocaleString('es-MX')}`;
+}
+
 function readConditions(text: string): string[] {
-  return text.split(/\n/)
-    .map((line) => line.trim())
-    .filter((line) => /^(incluye|no incluye|garant[ií]a|tiempo|condici[oó]n)\b/i.test(line))
-    .slice(0, 8);
+  return text.split(/\n/).map((line) => line.trim()).filter(isCondition).slice(0, 8);
+}
+
+function isCondition(line: string): boolean {
+  const folded = fold(line);
+  return /^(?:incluye|no incluye|garantia|tiempo|condicion)\b/.test(folded)
+    || /dias habiles|cabina presurizada|sikkens|igualacion de tono|garantia de un ano|pendientes de cotizacion|sujetos a autorizacion/.test(folded);
+}
+
+function unmappedTreatment(text: string): boolean {
+  const folded = fold(text);
+  return /\brestauracion\b/.test(folded) && !/restauracion y pintura/.test(folded);
 }
 
 function readService(text: string, requested: string | null): IntakeService | null {
@@ -420,7 +651,7 @@ function chooseChannel(text: string, parts: number, photos: number, service: Int
 
 function matchPart(line: string): string | null {
   const folded = fold(line);
-  const found = PARTS.find((part) => new RegExp(`(^|\\s)${part}(\\s|$)`).test(folded));
+  const found = PARTS.find((part) => new RegExp(`(?:^|\\s)${part}(?=$|[\\s,.;:])`).test(folded));
   if (!found) return null;
   const start = folded.indexOf(found);
   return line.trim().slice(start, start + found.length);
@@ -428,6 +659,7 @@ function matchPart(line: string): string | null {
 
 function treatmentOf(line: string): IntakeTreatment | null {
   const folded = fold(line);
+  if (/\brestauracion\b/.test(folded) && !/restauracion y pintura/.test(folded)) return null;
   return TREATMENTS.find((item) => item.pattern.test(folded))?.treatment ?? null;
 }
 
@@ -511,6 +743,7 @@ function emptyDraft(photoMark: string, gaps: string[]): IntakeDraft {
     conditions: [],
     service: null,
     gaps,
+    notes: [],
     sourceKey: sourceKey('', photoMark),
   };
 }
