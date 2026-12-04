@@ -536,6 +536,69 @@ describe('CAL-033 ingreso humano', () => {
     expect(stored).toContain('2100');
     expect(stored).not.toContain('authorized_intake');
   });
+
+  it('confirma la severidad humana con el escritor privado y no toca AF-000024', async () => {
+    const env = stagingEnv();
+    const route = routed();
+    const preserved = '{"case_id":"AF-000024","photo_archive_status":"archived_private","photo_refs":["IMG-000001"],"line_items":[{"line_id":"L01","part":"Fascia delantera","price_mxn":3800}]}';
+    route.github.files.set('data/cases/AF-000024.json', { sha: 'af-000024', text: preserved });
+    const text = 'Fascia delantera\nReparación y pintura\nDaño medio\n$3,800\nTotal: $3,800\n';
+    const photos = photosOf([minimalDecodablePng([40, 80, 120])]);
+    const prepared = await prepareHumanIntake(env, owner, { text, photos });
+    expect(prepared.vehicle.make).toBeNull();
+    expect(prepared.colors.exterior).toBeNull();
+    expect(prepared.disposition).toBe('listo_para_revisar');
+    const saved = await registerHumanIntake(env, owner, {
+      text,
+      photos,
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos, clock: () => '2026-12-04T16:00:00.000Z' });
+    expect(saved.disposition).toBe('registrado');
+    expect(saved.severityApproval).toBe('validado');
+    expect(saved.colorRecord).toBe('no_aplica');
+    expect(saved.photoArchive).toBe('archivado');
+    expect(saved.recordId).not.toBe('AF-000024');
+    const stored = [...route.github.files.values()].map((file) => file.text).join('\n');
+    expect(stored).toContain('"authorization": "authorized_intake"');
+    expect(stored).toContain('"provenance": "human_declaration"');
+    expect(stored).not.toContain('authenticated_owner');
+    expect(route.github.files.get('data/cases/AF-000024.json')?.text).toBe(preserved);
+  });
+
+  it('informa la causa cuando la confirmación de severidad no tiene permiso', async () => {
+    const env = stagingEnv();
+    const route = routed();
+    let writes = 0;
+    const files: SeverityFiles = {
+      async read(path) {
+        return route.severityFiles.read(path);
+      },
+      async write(path, content, sha) {
+        writes += 1;
+        if (content.includes('authorized_intake')) throw new SeverityError('forbidden');
+        return route.severityFiles.write(path, content, sha);
+      },
+    };
+    const text = 'Fascia delantera\nReparación y pintura\nDaño medio\n$3,800\nTotal: $3,800\n';
+    const photos = photosOf([minimalDecodablePng([8, 16, 24])]);
+    const prepared = await prepareHumanIntake(env, owner, { text, photos });
+    const saved = await registerHumanIntake(env, owner, {
+      text,
+      photos,
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos, severityFiles: files, clock: () => '2026-12-04T16:00:00.000Z' });
+    expect(saved.recordId).toMatch(/^AF-/);
+    expect(saved.disposition).toBe('enriquecimiento_pendiente');
+    expect(saved.severityApproval).toBe('propuesto');
+    expect(saved.cause).toBe('severidad_permiso');
+    expect(saved.pendingNote).toBe('No hay permiso para confirmar la severidad.');
+    expect(writes).toBeGreaterThan(0);
+    const stored = route.github.files.get(`data/cases/${saved.recordId}.json`)?.text ?? '';
+    expect(stored).toContain('"price_mxn": 3800');
+    expect(stored).not.toContain('authorized_intake');
+  });
 });
 
 function pngChunk(type: string, data: Buffer): Buffer {

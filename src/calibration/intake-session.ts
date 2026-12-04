@@ -19,7 +19,9 @@ import {
 import { isAgentIntake } from './intake-origin';
 import { importRepairQuote } from './repair-quote-import';
 import type { RepairArchive } from './repair-quote-writer';
-import { approveIntakeSummary, type SeverityFiles, type SeverityLevel } from './severity-annotation';
+import type { ColorImportReport } from './color-import';
+import { approveIntakeSummary, SeverityError, type SeverityFiles, type SeverityLevel } from './severity-annotation';
+import { openSeverityFiles } from './severity-review.module';
 
 /**
  * Prepara y registra un expediente humano por vez.
@@ -66,7 +68,9 @@ export type IntakePreview = {
   recordId?: string;
   photoArchive: 'sin_fotografias' | 'pendiente' | 'archivado';
   severityApproval: 'no_aplica' | 'propuesto' | 'validado';
+  colorRecord: 'no_aplica' | 'registrado' | 'pendiente';
   cause?: string;
+  pendingNote?: string;
   timings: IntakeTimings;
   externalCalls: IntakeCalls;
 };
@@ -191,7 +195,9 @@ export async function registerHumanIntake(
       recordId: recorded.recordId,
       photoArchive: recorded.photoArchive,
       severityApproval: recorded.severityApproval,
+      colorRecord: recorded.colorRecord,
       cause: recorded.cause,
+      pendingNote: recorded.pendingNote,
       timings: { ...prepared.timings, validateMs, uploadMs, writeMs, verifyMs: recorded.verifyMs, totalMs: Date.now() - started },
       calls,
     });
@@ -267,27 +273,37 @@ async function writeIntake(
     repairArchive?: RepairArchive;
     commercialArchive?: CommercialArchive;
   },
-): Promise<Pick<IntakePreview, 'disposition' | 'recordId' | 'photoArchive' | 'severityApproval' | 'cause'> & { verifyMs: number }> {
+): Promise<Pick<IntakePreview, 'disposition' | 'recordId' | 'photoArchive' | 'severityApproval' | 'colorRecord' | 'cause' | 'pendingNote'> & { verifyMs: number }> {
   const draft = prepared.draft;
   if (env.CALIBRATION_INGEST_ENABLED !== 'false' || env.DB_SYNCHRONIZE !== 'false') {
-    return { disposition: 'error_recuperable', photoArchive: 'pendiente', severityApproval: 'no_aplica', verifyMs: 0 };
+    return { disposition: 'error_recuperable', photoArchive: 'pendiente', severityApproval: 'no_aplica', colorRecord: 'no_aplica', verifyMs: 0 };
   }
   if (draft.channel === 'af') {
     const report = await importCalibrationCase(env, afInput(draft, prepared.images), deps);
-    return finish(draft, report.result === 'ok', report.status, report.caseId, report.photoArchiveStatus, report.severity, report.enriched, report.category, user, env, deps.severityFiles);
+    return finish(draft, report.result === 'ok', report.status, report.caseId, report.photoArchiveStatus, report.severity, report.color, report.category, user, env, deps.severityFiles, deps.transport);
   }
   if (draft.channel === 'cq') {
     const report = await importCommercialQuote(env, cqInput(draft), deps);
     const photoArchive = prepared.images.length > 0 ? 'pendiente' as const : 'sin_fotografias' as const;
     if (report.result !== 'ok') {
-      return { disposition: report.status === 'already_exists' ? 'ya_existe' : report.category === 'partial' ? 'error_recuperable' : 'requiere_correccion', recordId: report.quoteId, photoArchive, severityApproval: 'no_aplica', cause: report.category, verifyMs: 0 };
+      return { disposition: report.status === 'already_exists' ? 'ya_existe' : report.category === 'partial' ? 'error_recuperable' : 'requiere_correccion', recordId: report.quoteId, photoArchive, severityApproval: 'no_aplica', colorRecord: 'no_aplica', cause: report.category, verifyMs: 0 };
     }
-    const saved = report.status === 'already_exists' ? 'ya_existe' : photoArchive === 'pendiente' ? 'evidencia_pendiente' : 'registrado';
-    return { disposition: saved, recordId: report.quoteId, photoArchive, severityApproval: 'no_aplica', verifyMs: 0 };
+    const colorRecord = commercialColorRecord(draft, report.color);
+    const saved = report.status === 'already_exists' ? 'ya_existe' : photoArchive === 'pendiente' ? 'evidencia_pendiente' : colorRecord === 'pendiente' ? 'enriquecimiento_pendiente' : 'registrado';
+    return {
+      disposition: saved,
+      recordId: report.quoteId,
+      photoArchive,
+      severityApproval: 'no_aplica',
+      colorRecord,
+      cause: colorRecord === 'pendiente' ? 'color_pendiente' : undefined,
+      pendingNote: colorRecord === 'pendiente' ? 'El color declarado no se pudo escribir.' : undefined,
+      verifyMs: 0,
+    };
   }
   const report = await importRepairQuote(env, rqInput(draft), deps);
   const photos = prepared.images.length > 0 ? 'pending_private_archive' : 'not_provided';
-  return finish(draft, report.result === 'ok', report.status, report.quoteId, photos, report.severity, report.enriched, report.category, user, env, deps.severityFiles);
+  return finish(draft, report.result === 'ok', report.status, report.quoteId, photos, report.severity, report.color, report.category, user, env, deps.severityFiles, deps.transport);
 }
 
 async function finish(
@@ -297,19 +313,22 @@ async function finish(
   recordId: string | undefined,
   photos: string | undefined,
   severity: { items?: Array<{ lineId: string; annotationId?: string; status: string }> } | undefined,
-  enriched: boolean | undefined,
+  color: ColorImportReport | undefined,
   cause: string | undefined,
   user: AuthenticatedUser,
   env: NodeJS.ProcessEnv,
   files: SeverityFiles | undefined,
-): Promise<Pick<IntakePreview, 'disposition' | 'recordId' | 'photoArchive' | 'severityApproval' | 'cause'> & { verifyMs: number }> {
-  const photoArchive = photos === 'archived_private' ? 'archivado' : photos === 'not_provided' ? 'sin_fotografias' : 'pendiente';
+  transport: typeof fetch | undefined,
+): Promise<Pick<IntakePreview, 'disposition' | 'recordId' | 'photoArchive' | 'severityApproval' | 'colorRecord' | 'cause' | 'pendingNote'> & { verifyMs: number }> {
+  const photoArchive: IntakePreview['photoArchive'] = photos === 'archived_private' ? 'archivado' : photos === 'not_provided' ? 'sin_fotografias' : 'pendiente';
+  const colorRecord = colorRecordOf(draft, color);
   if (!ok) {
       return {
         disposition: status === 'already_exists' ? 'ya_existe' : status === 'partial' ? 'error_recuperable' : 'requiere_correccion',
         recordId,
         photoArchive,
         severityApproval: 'no_aplica',
+        colorRecord: 'no_aplica',
         cause,
         verifyMs: 0,
       };
@@ -321,31 +340,103 @@ async function finish(
   });
   let severityApproval: IntakePreview['severityApproval'] = reviewed.length > 0 ? 'propuesto' : 'no_aplica';
   let verifyMs = 0;
-  if (reviewed.length > 0 && files && recordId) {
-    const verifyStarted = Date.now();
-    try {
-      const approved = await approveIntakeSummary(files, env, user, {
-        subjectId: recordId,
-        summaryReviewed: true,
-        items: reviewed,
-      });
-      severityApproval = approved.complete ? 'validado' : 'propuesto';
-    } catch {
+  let approvalCause = cause;
+  let pendingNote: string | undefined;
+  const humanDeclared = draft.lines.some((line) => line.severity && line.severitySource === 'human_declaration');
+  if (reviewed.length > 0 && recordId) {
+    const writer = await severityWriter(env, transport, files);
+    if (!writer.files) {
       severityApproval = 'propuesto';
-    } finally {
-      verifyMs = Date.now() - verifyStarted;
+      approvalCause = writer.cause;
+      pendingNote = writer.note;
+    } else {
+      const verifyStarted = Date.now();
+      try {
+        const approved = await approveIntakeSummary(writer.files, env, user, {
+          subjectId: recordId,
+          summaryReviewed: true,
+          items: reviewed,
+        });
+        severityApproval = approved.complete ? 'validado' : 'propuesto';
+        if (!approved.complete) {
+          approvalCause = 'severidad_conflicto';
+          const names = approved.conflicts.map((item) => lineName(draft, item.lineId));
+          pendingNote = `La severidad de ${names.join(', ')} no coincide con la anotación guardada.`;
+        }
+      } catch (err) {
+        severityApproval = 'propuesto';
+        approvalCause = severityCause(err);
+        pendingNote = severityNote(err);
+      } finally {
+        verifyMs = Date.now() - verifyStarted;
+      }
     }
+  } else if (humanDeclared) {
+    severityApproval = 'propuesto';
+    approvalCause = 'severidad_almacenamiento';
+    pendingNote = 'La severidad declarada no quedó guardada.';
   }
-  if (status === 'already_exists') return { disposition: 'ya_existe', recordId, photoArchive, severityApproval, verifyMs };
-  if (photoArchive === 'pendiente') return { disposition: 'evidencia_pendiente', recordId, photoArchive, severityApproval, verifyMs };
-  if (enriched === false || severityApproval === 'propuesto') {
-    return { disposition: 'enriquecimiento_pendiente', recordId, photoArchive, severityApproval, verifyMs };
+  if (colorRecord === 'pendiente') {
+    approvalCause = approvalCause ?? 'color_pendiente';
+    pendingNote = [pendingNote, 'El color declarado no se pudo escribir.'].filter(Boolean).join(' ');
   }
-  return { disposition: 'registrado', recordId, photoArchive, severityApproval, verifyMs };
+  const shared = { recordId, photoArchive, severityApproval, colorRecord, cause: approvalCause, pendingNote, verifyMs };
+  if (status === 'already_exists') return { disposition: 'ya_existe', ...shared };
+  if (photoArchive === 'pendiente') return { disposition: 'evidencia_pendiente', ...shared };
+  if (severityApproval === 'propuesto' || colorRecord === 'pendiente') {
+    return { disposition: 'enriquecimiento_pendiente', ...shared };
+  }
+  return { disposition: 'registrado', ...shared };
+}
+
+async function severityWriter(
+  env: NodeJS.ProcessEnv,
+  transport: typeof fetch | undefined,
+  files: SeverityFiles | undefined,
+): Promise<{ files?: SeverityFiles; cause?: string; note?: string }> {
+  if (files) return { files };
+  try {
+    return { files: openSeverityFiles(env, transport ?? fetch) };
+  } catch (err) {
+    return { cause: severityCause(err), note: severityNote(err) };
+  }
+}
+
+function severityCause(err: unknown): string {
+  if (err instanceof SeverityError) {
+    if (err.code === 'forbidden' || err.code === 'hidden') return 'severidad_permiso';
+    if (err.code === 'unauthorized') return 'severidad_sesion';
+    if (err.code === 'conflict') return 'severidad_conflicto';
+  }
+  return 'severidad_almacenamiento';
+}
+
+function severityNote(err: unknown): string {
+  const cause = severityCause(err);
+  if (cause === 'severidad_permiso') return 'No hay permiso para confirmar la severidad.';
+  if (cause === 'severidad_sesion') return 'La sesión no autoriza la confirmación de la severidad.';
+  if (cause === 'severidad_conflicto') return 'La severidad declarada no coincide con la anotación guardada.';
+  return 'No se pudo guardar la confirmación de la severidad.';
+}
+
+function colorRecordOf(draft: IntakeDraft, color: ColorImportReport | undefined): IntakePreview['colorRecord'] {
+  const requested = draft.colors.exteriorSource === 'human_declaration' || Boolean(draft.colors.requested);
+  if (!requested) return 'no_aplica';
+  if (!color || color.status === 'pending' || color.enriched === false) return 'pendiente';
+  return 'registrado';
+}
+
+function commercialColorRecord(draft: IntakeDraft, color: { enriched?: boolean; status?: string } | undefined): IntakePreview['colorRecord'] {
+  return colorRecordOf(draft, color as ColorImportReport | undefined);
 }
 
 function lineId(index: number): string {
   return `L${String(index + 1).padStart(2, '0')}`;
+}
+
+function lineName(draft: IntakeDraft, id: string): string {
+  const index = Number(id.slice(1)) - 1;
+  return draft.lines[index]?.part || id;
 }
 
 function declaredLevel(draft: IntakeDraft, id: string): SeverityLevel | null {
@@ -529,10 +620,12 @@ function previewOf(
     disposition: IntakeDisposition;
     photoArchive: IntakePreview['photoArchive'];
     severityApproval: IntakePreview['severityApproval'];
+    colorRecord?: IntakePreview['colorRecord'];
     timings: IntakeTimings;
     calls: IntakePreview['externalCalls'];
     recordId?: string;
     cause?: string;
+    pendingNote?: string;
   },
 ): IntakePreview {
   const draft = prepared.draft;
@@ -555,7 +648,9 @@ function previewOf(
     recordId: extra.recordId,
     photoArchive: extra.photoArchive,
     severityApproval: extra.severityApproval,
+    colorRecord: extra.colorRecord ?? 'no_aplica',
     cause: extra.cause,
+    pendingNote: extra.pendingNote,
     timings: extra.timings,
     externalCalls: extra.calls,
   };
