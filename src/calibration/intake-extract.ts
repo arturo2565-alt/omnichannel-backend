@@ -120,6 +120,7 @@ export type IntakeService = 'exterior_bath' | 'bath_with_bodywork' | 'color_chan
 export type IntakeLine = {
   part: string;
   treatment: IntakeTreatment;
+  scope: string | null;
   severity: IntakeSeverity | null;
   severitySource: 'human_declaration' | 'visual_inference' | null;
   priceMxn: number;
@@ -246,12 +247,15 @@ export function applyIntakeCorrections(draft: IntakeDraft, corrections: IntakeCo
       const severity = line.severity ?? null;
       const level = severity && INTAKE_SEVERITIES.includes(severity) ? severity : null;
       const prior = draft.lines[index];
+      const part = line.part.trim();
       const keptVisual = prior?.severitySource === 'visual_inference'
         && prior.severity === level
-        && prior.part === line.part.trim();
+        && prior.part === part;
+      const sameWork = prior?.part === part && prior?.treatment === line.treatment;
       return [{
-        part: line.part.trim(),
+        part,
         treatment: line.treatment,
+        scope: sameWork ? prior?.scope ?? null : null,
         severity: level,
         severitySource: level ? (keptVisual ? 'visual_inference' as const : 'human_declaration' as const) : null,
         priceMxn: line.priceMxn as number,
@@ -371,14 +375,15 @@ function readVehicle(text: string, notes: string[]): { vehicle: IntakeDraft['veh
   const yearText = labeled('a(?:n|ñ)o');
   const labeledYear = yearText && /^\d{4}$/.test(yearText) ? Number(yearText) : null;
   const vehicleLine = labeled('veh(?:i|í)culo');
-  const labeledModel = labeled('modelo') ?? (vehicleLine ? vehicleLine.replace(/\b(?:19|20)\d{2}\b/g, '').trim() || null : null);
-  const naturals = text.split(/\n/).flatMap((line) => {
+  const labeledModel = labeled('modelo');
+  const fromLabel = vehicleLine ? phraseVehicle(vehicleLine) : null;
+  const naturals = [fromLabel, ...text.split(/\n/).flatMap((line) => {
     if (/^(?:marca|modelo|ano|version|vehiculo|color)\b/.test(fold(line))) return [];
     const found = naturalVehicle(line);
     if (!found) return [];
     if (/se observa/.test(fold(line))) found.color = null;
     return [found];
-  });
+  })].filter((item): item is NonNullable<typeof fromLabel> => item != null);
   const make = agree(naturals.map((item) => item.make), labeled('marca'));
   const model = agree(naturals.map((item) => item.model), labeledModel);
   const yearValues = naturals.map((item) => item.year);
@@ -398,6 +403,15 @@ function readVehicle(text: string, notes: string[]): { vehicle: IntakeDraft['veh
     conflict,
     colorConflict: color.conflict,
   };
+}
+
+function phraseVehicle(phrase: string): { make: string | null; model: string | null; year: number | null; variant: string | null; color: string | null } | null {
+  const parsed = naturalVehicle(phrase);
+  if (parsed) return parsed;
+  const year = yearIn(phrase);
+  const model = phrase.replace(/\b(?:19|20)\d{2}\b/g, '').replace(/\s+/g, ' ').trim() || null;
+  if (!model && year == null) return null;
+  return { make: null, model, year, variant: null, color: null };
 }
 
 function naturalVehicle(line: string): { make: string | null; model: string | null; year: number | null; variant: string | null; color: string | null } | null {
@@ -564,6 +578,7 @@ function readLines(text: string, gaps: string[], notes: string[]): IntakeLine[] 
       complete.push({
         part: block.part,
         treatment: block.treatment,
+        scope: scopeOf(block.raw, block.treatment),
         severity: block.severity,
         severitySource: block.severitySource,
         priceMxn: block.priceMxn,
@@ -661,6 +676,11 @@ function treatmentOf(line: string): IntakeTreatment | null {
   const folded = fold(line);
   if (/\brestauracion\b/.test(folded) && !/restauracion y pintura/.test(folded)) return null;
   return TREATMENTS.find((item) => item.pattern.test(folded))?.treatment ?? null;
+}
+
+function scopeOf(raw: string, treatment: IntakeTreatment | null): string | null {
+  if (treatment === 'paint' && /restauracion y pintura/.test(fold(raw))) return 'Restauración y pintura';
+  return null;
 }
 
 function severityOf(line: string): { level: IntakeSeverity; source: 'human_declaration' | 'visual_inference' } | null {

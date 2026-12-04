@@ -21,6 +21,7 @@ import { importRepairQuote } from './repair-quote-import';
 import type { RepairArchive } from './repair-quote-writer';
 import type { ColorImportReport } from './color-import';
 import { approveIntakeSummary, SeverityError, type SeverityFiles, type SeverityLevel } from './severity-annotation';
+import type { SeverityRequest } from './severity-import';
 import { openSeverityFiles } from './severity-review.module';
 
 /**
@@ -469,7 +470,7 @@ function afInput(draft: IntakeDraft, images: Buffer[]): CalibrationImportInput {
       damage_severity: 'unknown',
       validation: 'human_confirmed',
     })),
-    visual_observations: [],
+    visual_observations: workScopeNotes(draft),
     images,
     operator_statement: reviewedStatement(draft),
     severity: severityInput(draft),
@@ -498,7 +499,7 @@ function rqInput(draft: IntakeDraft): unknown {
       prices: money(line.priceMxn),
     })),
     quoted_total_mxn: draft.totalMxn,
-    conditions: colorConditions(draft),
+    conditions: [...workScopeNotes(draft), ...colorConditions(draft)].slice(0, 8),
     severity: severityInput(draft),
   };
 }
@@ -534,12 +535,15 @@ function cqInput(draft: IntakeDraft): unknown {
   };
 }
 
-function severityInput(draft: IntakeDraft) {
-  const items = draft.lines.flatMap((line, index) => (
-    line.severity && line.severitySource === 'human_declaration'
-      ? [{ lineId: lineId(index), assessment: 'human_declaration' as const, level: line.severity }]
-      : []
-  ));
+function severityInput(draft: IntakeDraft): SeverityRequest[] | null {
+  const items: SeverityRequest[] = [];
+  draft.lines.forEach((line, index) => {
+    if (line.severity && line.severitySource === 'human_declaration') {
+      items.push({ lineId: lineId(index), assessment: 'human_declaration', level: line.severity });
+      return;
+    }
+    if (!line.severity) items.push({ lineId: lineId(index), assessment: 'insufficient_evidence' });
+  });
   return items.length > 0 ? items : null;
 }
 
@@ -552,12 +556,20 @@ function reviewedStatement(draft: IntakeDraft): string {
     draft.colors.requested ? `Color solicitado: ${draft.colors.requested}` : '',
     ...draft.lines.flatMap((line) => [
       line.part,
-      treatmentWords(line.treatment),
+      line.scope ?? treatmentWords(line.treatment),
       line.severity && line.severitySource === 'human_declaration' ? `Daño ${line.severity.replace('_', ' ')}` : '',
       `$${line.priceMxn}`,
     ]),
     ...draft.conditions,
   ].filter(Boolean).join('\n');
+}
+
+function workScopeNotes(draft: IntakeDraft): string[] {
+  return draft.lines.flatMap((line) => (
+    line.scope
+      ? [`La cotización declara restauración y pintura en ${line.part}. El tratamiento canónico registrado es pintura.`]
+      : []
+  ));
 }
 
 function treatmentWords(treatment: IntakeDraft['lines'][number]['treatment']): string {

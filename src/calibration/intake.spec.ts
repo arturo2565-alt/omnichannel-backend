@@ -633,6 +633,7 @@ describe('CAL-036 cotización de WhatsApp', () => {
       ['Puerta trasera izquierda', 'repair_paint', 'medio_fuerte', 'human_declaration', 4400],
       ['Ambos rines traseros', 'paint', 'medio_leve', 'human_declaration', 3900],
     ]);
+    expect(draft.lines.map((line) => line.scope)).toEqual([null, null, null, null, 'Restauración y pintura']);
     expect(draft.totalMxn).toBe(20300);
     expect(draft.gaps).toEqual([]);
     expect(draft.conditions.map((line) => line.replace(/^[^\p{L}]+/u, ''))).toEqual([
@@ -673,7 +674,10 @@ describe('CAL-036 cotización de WhatsApp', () => {
       ['Puerta trasera izquierda', 4400],
       ['Ambos rines traseros', 3900],
     ]);
-    expect(stored.visual_observations ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining('sin clasificación')]));
+    expect(stored.visual_observations).toEqual([
+      'La cotización declara restauración y pintura en Ambos rines traseros. El tratamiento canónico registrado es pintura.',
+    ]);
+    expect(stored.line_items.filter((item: { price_mxn: number }) => item.price_mxn === 3900)).toHaveLength(1);
     const notes = [...route.github.files.values()].map((file) => file.text).join('\n');
     expect(notes).toContain('"level": "medio"');
     expect(notes).toContain('"level": "medio_fuerte"');
@@ -702,7 +706,11 @@ describe('CAL-036 cotización de WhatsApp', () => {
     expect(mg.colors.exterior).toBe('gris');
 
     const labeled = extractHumanIntake('Vehículo: MG MG5\nColor exterior: Rojo\nFascia delantera\nPintura\nDaño leve\n$2,000\nTotal: $2,000\n', 0, 'mg-rotulo');
-    expect(labeled.vehicle).toEqual({ make: null, model: 'MG MG5', year: null, variant: null });
+    expect(labeled.vehicle).toEqual({ make: 'MG', model: 'MG5', year: null, variant: null });
+    const passatLabel = extractHumanIntake('Vehículo: Volkswagen Passat B6 2007\nFascia delantera\nReparación y pintura\nDaño leve\n$1,000\nTotal: $1,000\n', 0, 'passat-rotulo');
+    expect(passatLabel.vehicle).toEqual({ make: 'Volkswagen', model: 'Passat', year: 2007, variant: 'B6' });
+    const unnamed = extractHumanIntake('Vehículo: Sedán 2019\nFascia delantera\nReparación y pintura\nDaño leve\n$1,000\nTotal: $1,000\n', 0, 'sin-marca');
+    expect(unnamed.vehicle).toEqual({ make: null, model: 'Sedán', year: 2019, variant: null });
     expect(labeled.colors.exterior).toBe('rojo');
     expect(labeled.gaps).toEqual([]);
 
@@ -712,7 +720,7 @@ describe('CAL-036 cotización de WhatsApp', () => {
     expect(bare.vehicle).toEqual({ make: null, model: null, year: null, variant: null });
   });
 
-  it('pide corrección cuando el vehículo, el color, el total o el tratamiento no cierran', () => {
+  it('pide corrección cuando el vehículo, el color, el total o el tratamiento no cierran', async () => {
     const clash = extractHumanIntake('Es un Volkswagen Passat año 2007\nEs un Mazda 3 año 2026\nFascia delantera reparación y pintura daño leve $1,000\nTotal: $1,000\n', 0, 'choque');
     expect(clash.gaps).toContain('vehiculo_contradictorio');
     expect(clash.vehicle.make).toBeNull();
@@ -740,6 +748,29 @@ describe('CAL-036 cotización de WhatsApp', () => {
     const phone = extractHumanIntake('Mazda 3 2020 rojo\nEl teléfono es 5512345678\nFascia delantera reparación y pintura daño leve $1,000\nTotal: $1,000\n', 0, 'telefono');
     expect(phone.gaps).toEqual(['dato_personal']);
     expect(phone.lines).toEqual([]);
+
+    const open = extractHumanIntake('Fascia delantera\nReparación y pintura\n$3,800\nTotal: $3,800\n', 1, 'sin-nivel');
+    expect(open.gaps).toEqual([]);
+    expect(open.lines[0]).toMatchObject({ severity: null, severitySource: null, priceMxn: 3800 });
+    const env = stagingEnv();
+    const photos = photosOf([minimalDecodablePng([4, 8, 12])]);
+    const prepared = await prepareHumanIntake(env, owner, { text: 'Fascia delantera\nReparación y pintura\n$3,800\nTotal: $3,800\n', photos });
+    expect(prepared.disposition).toBe('listo_para_revisar');
+    const route = routed();
+    const saved = await registerHumanIntake(env, owner, {
+      text: 'Fascia delantera\nReparación y pintura\n$3,800\nTotal: $3,800\n',
+      photos,
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' });
+    expect(saved.disposition).toBe('registrado');
+    expect(saved.severityApproval).toBe('no_aplica');
+    const notes = [...route.github.files.values()].map((file) => file.text).join('\n');
+    expect(notes).toContain('"status": "unknown"');
+    expect(notes).toContain('"provenance": "insufficient_evidence"');
+    expect(notes).toContain('"level": null');
+    expect(notes).not.toContain('authorized_intake');
+    expect(notes).toContain('"price_mxn": 3800');
 
     const schedule = extractHumanIntake('Fascia delantera reparación y pintura daño leve $1,000\n¿Agendamos el viernes a las 10:00 a.m.?\nTotal: $1,000\n', 0, 'cita');
     expect(schedule.lines).toEqual([expect.objectContaining({ part: 'Fascia delantera', priceMxn: 1000 })]);
