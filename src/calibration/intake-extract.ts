@@ -181,15 +181,20 @@ export function applyIntakeCorrections(draft: IntakeDraft, corrections: IntakeCo
     if (corrections.colors.requested !== undefined) next.colors.requested = blank(corrections.colors.requested);
   }
   if (corrections.lines) {
-    next.lines = corrections.lines.flatMap((line) => {
+    next.lines = corrections.lines.flatMap((line, index) => {
       if (!line.part?.trim() || !line.treatment || !INTAKE_TREATMENTS.includes(line.treatment)) return [];
       if (!Number.isInteger(line.priceMxn) || (line.priceMxn ?? 0) < 1) return [];
       const severity = line.severity ?? null;
+      const level = severity && INTAKE_SEVERITIES.includes(severity) ? severity : null;
+      const prior = draft.lines[index];
+      const keptVisual = prior?.severitySource === 'visual_inference'
+        && prior.severity === level
+        && prior.part === line.part.trim();
       return [{
         part: line.part.trim(),
         treatment: line.treatment,
-        severity: severity && INTAKE_SEVERITIES.includes(severity) ? severity : null,
-        severitySource: severity ? 'human_declaration' as const : null,
+        severity: level,
+        severitySource: level ? (keptVisual ? 'visual_inference' as const : 'human_declaration' as const) : null,
         priceMxn: line.priceMxn as number,
       }];
     });

@@ -1,3 +1,4 @@
+import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { crc32 } from 'node:zlib';
 import { generateKeyPairSync } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -7,11 +8,12 @@ import {
   CALIBRATION_DIAGNOSTIC_PROJECT_ID,
   CALIBRATION_DIAGNOSTIC_SERVICE_ID,
 } from './calibration-diagnose';
+import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { minimalDecodablePng } from './calibration-image-archive.service';
 import { extractHumanIntake, readModelSuggestion } from './intake-extract';
 import { isAgentIntake, storedIntakeOrigin } from './intake-origin';
 import { prepareHumanIntake, registerHumanIntake } from './intake-session';
-import { parseBody } from './intake.module';
+import { IntakeController, parseBody } from './intake.module';
 import { SeverityError, assertSeverityRead, assertSeverityWrite, type SeverityFiles } from './severity-annotation';
 import { memoryGithub } from '../../test/calibration-memory-github';
 
@@ -374,10 +376,165 @@ describe('CAL-033 ingreso humano', () => {
     expect(retried.disposition === 'registrado' || retried.disposition === 'ya_existe').toBe(true);
   });
 
-  it('rechaza una propuesta del agente antes de escribir', () => {
+  it('rechaza una propuesta del agente antes de escribir', async () => {
     expect(() => parseBody({ text: QUOTE, origin: 'pegazuz_agent' })).toThrow(/rejected/);
     expect(() => parseBody({ text: QUOTE, source: { kind: 'pegazuz_agent_quote' } })).toThrow(/rejected/);
     expect(() => parseBody({ text: QUOTE, operatorRole: 'owner' })).toThrow(/rejected/);
+    const route = routed();
+    const before = route.github.files.size;
+    await expect(registerHumanIntake(stagingEnv(), owner, {
+      text: QUOTE,
+      origin: 'pegazuz_agent',
+      intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos })).rejects.toMatchObject({ code: 'rejected' });
+    expect(route.github.files.size).toBe(before);
+    expect(route.calls).toEqual([]);
+  });
+
+  it('solo el propietario autorizado prepara o registra, y producción queda oculta', async () => {
+    const guards = Reflect.getMetadata(GUARDS_METADATA, IntakeController) as unknown[];
+    expect(guards).toContain(JwtAuthGuard);
+    expect(readFileSync('src/auth/strategies/jwt.strategy.ts', 'utf8')).toContain('ignoreExpiration: false');
+    const env = stagingEnv();
+    await expect(prepareHumanIntake(env, undefined, { text: QUOTE })).rejects.toMatchObject({ code: 'unauthorized' });
+    await expect(registerHumanIntake(env, undefined, { text: QUOTE, intakeReviewed: true })).rejects.toMatchObject({ code: 'unauthorized' });
+    await expect(prepareHumanIntake(env, { ...owner, role: 'admin' }, { text: QUOTE })).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(prepareHumanIntake(env, { ...owner, role: 'agent' }, { text: QUOTE })).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(prepareHumanIntake(stagingEnv({ CALIBRATION_READ_ACTORS: 'otro@ensayo.test' }), owner, { text: QUOTE })).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(prepareHumanIntake(stagingEnv({ RAILWAY_ENVIRONMENT_NAME: 'production' }), owner, { text: QUOTE })).rejects.toMatchObject({ code: 'hidden' });
+    await expect(prepareHumanIntake(stagingEnv({ PEGAZUZ_ENV: 'production' }), owner, { text: QUOTE })).rejects.toMatchObject({ code: 'hidden' });
+    await expect(registerHumanIntake(stagingEnv({ CALIBRATION_INGEST_ENABLED: 'true' }), owner, { text: QUOTE, intakeReviewed: true })).rejects.toMatchObject({ code: 'hidden' });
+    expect(readFileSync('src/app.module.ts', 'utf8')).not.toContain('CalibrationIngestController');
+  });
+
+  it('invalida la revisión si cambian precio, pieza, tratamiento, color o severidad', async () => {
+    const env = stagingEnv();
+    const photos = photosOf([minimalDecodablePng([180, 20, 30])]);
+    const text = 'Marca: Mazda\nModelo: 3\nAño: 2026\nColor exterior: Rojo\nFascia delantera\nReparación y pintura\nDaño leve\n$3,800\nTotal: $3,800\n';
+    const prepared = await prepareHumanIntake(env, owner, { text, photos });
+    const changes = [
+      { lines: [{ part: 'Cofre', treatment: 'repair_paint', severity: 'leve', priceMxn: 3800 }], totalMxn: 3800 },
+      { lines: [{ part: 'Fascia delantera', treatment: 'replace', severity: 'leve', priceMxn: 3800 }], totalMxn: 3800 },
+      { lines: [{ part: 'Fascia delantera', treatment: 'repair_paint', severity: 'fuerte', priceMxn: 3800 }], totalMxn: 3800 },
+      { lines: [{ part: 'Fascia delantera', treatment: 'repair_paint', severity: 'leve', priceMxn: 3900 }], totalMxn: 3900 },
+      { colors: { exterior: 'negro' } },
+    ];
+    for (const corrections of changes) {
+      const next = await prepareHumanIntake(env, owner, { text, photos, corrections });
+      expect(next.reviewToken).not.toBe(prepared.reviewToken);
+      const route = routed();
+      const saved = await registerHumanIntake(env, owner, {
+        text,
+        photos,
+        corrections,
+        reviewToken: prepared.reviewToken,
+        intakeReviewed: true,
+      }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' });
+      expect(saved.disposition).toBe('requiere_correccion');
+      expect(saved.recordId).toBeUndefined();
+      expect([...route.github.files.keys()].some((path) => /AF-00000[^1]/.test(path))).toBe(false);
+    }
+  });
+
+  it('no registra un total que no cuadra y no reescribe un expediente ya guardado', async () => {
+    const env = stagingEnv();
+    const photos = photosOf([minimalDecodablePng([180, 20, 30]), minimalDecodablePng([16, 80, 40])]);
+    const uneven = await prepareHumanIntake(env, owner, { text: QUOTE.replace('$6,800', '$9,999') });
+    expect(uneven.gaps).toContain('total_distinto');
+    const empty = routed();
+    const blocked = await registerHumanIntake(env, owner, {
+      text: QUOTE.replace('$6,800', '$9,999'),
+      photos,
+      reviewToken: uneven.reviewToken,
+      intakeReviewed: true,
+    }, { transport: empty.transport, photos: empty.photos, severityFiles: empty.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' });
+    expect(blocked.disposition).toBe('requiere_correccion');
+    expect([...empty.github.files.keys()].filter((path) => path.startsWith('data/cases/AF-') && path !== 'data/cases/AF-000001.json')).toEqual([]);
+
+    const route = routed();
+    const prepared = await prepareHumanIntake(env, owner, { text: QUOTE, photos });
+    const recorded = await registerHumanIntake(env, owner, {
+      text: QUOTE,
+      photos,
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' });
+    const changed = await prepareHumanIntake(env, owner, {
+      text: QUOTE,
+      photos,
+      corrections: {
+        lines: [
+          { part: 'Fascia delantera', treatment: 'repair_paint', severity: 'leve', priceMxn: 3900 },
+          { part: 'Salpicadera izquierda', treatment: 'repair_paint', severity: 'leve', priceMxn: 3000 },
+        ],
+        totalMxn: 6900,
+      },
+    });
+    const rewrite = await registerHumanIntake(env, owner, {
+      text: QUOTE,
+      photos,
+      corrections: {
+        lines: [
+          { part: 'Fascia delantera', treatment: 'repair_paint', severity: 'leve', priceMxn: 3900 },
+          { part: 'Salpicadera izquierda', treatment: 'repair_paint', severity: 'leve', priceMxn: 3000 },
+        ],
+        totalMxn: 6900,
+      },
+      reviewToken: changed.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' });
+    expect(rewrite.disposition).toBe('requiere_correccion');
+    expect(rewrite.recordId).toBeUndefined();
+    const stored = [...route.github.files.values()].map((file) => file.text).join('\n');
+    expect(stored).toContain('"price_mxn": 3800');
+    expect(stored).not.toContain('"price_mxn": 3900');
+    expect([...route.github.files.keys()].filter((path) => /^data\/cases\/AF-\d+\.json$/.test(path)).sort()).toEqual([
+      'data/cases/AF-000001.json',
+      `data/cases/${recorded.recordId}.json`,
+    ]);
+    expect(recorded.recordId).toMatch(/^AF-/);
+    expect(route.github.files.get('data/cases/AF-000001.json')?.text).toBe(PROTECTED);
+  });
+
+  it('no valida una severidad solo observada y mide las etapas sin red real', async () => {
+    const env = stagingEnv();
+    const route = routed();
+    const text = 'Marca: Mazda\nModelo: 3\nAño: 2026\nColor exterior: Rojo\nFascia delantera\nPintura\nse observa daño leve\n$2,000\nTotal: $2,000\n';
+    const photos = photosOf([minimalDecodablePng([12, 12, 12])]);
+    const prepared = await prepareHumanIntake(env, owner, { text, photos });
+    expect(prepared.lines[0].severitySource).toBe('visual_inference');
+    expect(prepared.timings).toEqual(expect.objectContaining({
+      uploadMs: 0,
+      writeMs: 0,
+      verifyMs: 0,
+    }));
+    expect(prepared.timings.totalMs).toBeGreaterThanOrEqual(prepared.timings.extractMs);
+    const corrected = await prepareHumanIntake(env, owner, {
+      text,
+      photos,
+      corrections: {
+        lines: [{ part: 'Fascia delantera', treatment: 'paint', severity: 'leve', priceMxn: 2100 }],
+        totalMxn: 2100,
+      },
+    });
+    expect(corrected.lines[0].severitySource).toBe('visual_inference');
+    const saved = await registerHumanIntake(env, owner, {
+      text,
+      photos,
+      corrections: {
+        lines: [{ part: 'Fascia delantera', treatment: 'paint', severity: 'leve', priceMxn: 2100 }],
+        totalMxn: 2100,
+      },
+      reviewToken: corrected.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' });
+    expect(saved.severityApproval).not.toBe('validado');
+    expect(saved.timings.uploadMs).toBeGreaterThanOrEqual(0);
+    expect(saved.timings.writeMs).toBeGreaterThanOrEqual(0);
+    expect(saved.timings.verifyMs).toBe(0);
+    const stored = [...route.github.files.values()].map((file) => file.text).join('\n');
+    expect(stored).toContain('2100');
+    expect(stored).not.toContain('authorized_intake');
   });
 });
 

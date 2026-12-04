@@ -37,8 +37,11 @@ export type IntakeDisposition =
 
 export type IntakeTimings = {
   extractMs: number;
+  validateMs: number;
   privacyMs: number;
+  uploadMs: number;
   writeMs: number;
+  verifyMs: number;
   totalMs: number;
 };
 
@@ -85,7 +88,7 @@ export type PreparedIntake = {
   privacyWithheld: number;
   suggestion: ModelSuggestion | null;
   calls: IntakeCalls;
-  timings: Pick<IntakeTimings, 'extractMs' | 'privacyMs'>;
+  timings: Pick<IntakeTimings, 'extractMs' | 'validateMs' | 'privacyMs'>;
 };
 
 export class IntakeAccessError extends Error {
@@ -118,7 +121,7 @@ export async function prepareHumanIntake(
     disposition: ready ? 'listo_para_revisar' : 'requiere_correccion',
     photoArchive: prepared.images.length > 0 || prepared.privacyWithheld > 0 ? 'pendiente' : 'sin_fotografias',
     severityApproval: 'no_aplica',
-    timings: { ...prepared.timings, writeMs: 0, totalMs: Date.now() - started },
+    timings: { ...prepared.timings, uploadMs: 0, writeMs: 0, verifyMs: 0, totalMs: Date.now() - started },
     calls: prepared.calls,
   });
 }
@@ -141,37 +144,55 @@ export async function registerHumanIntake(
   assertOwner(env, user);
   const started = Date.now();
   const prepared = await composeIntake(env, body, deps);
+  const validateStarted = Date.now();
   const token = reviewTokenOf(prepared.draft, prepared.photoShas);
-  if (body.intakeReviewed !== true || body.reviewToken !== token || prepared.draft.gaps.length > 0) {
+  const reviewed = body.intakeReviewed === true && body.reviewToken === token && prepared.draft.gaps.length === 0;
+  const validateMs = prepared.timings.validateMs + (Date.now() - validateStarted);
+  if (!reviewed) {
     return previewOf(prepared, {
       disposition: 'requiere_correccion',
-      photoArchive: 'pendiente',
+      photoArchive: prepared.images.length > 0 ? 'pendiente' : 'sin_fotografias',
       severityApproval: 'no_aplica',
-      timings: { ...prepared.timings, writeMs: 0, totalMs: Date.now() - started },
+      timings: { ...prepared.timings, validateMs, uploadMs: 0, writeMs: 0, verifyMs: 0, totalMs: Date.now() - started },
       calls: prepared.calls,
     });
   }
-  const writeStarted = Date.now();
   const calls = { ...prepared.calls };
+  let uploadMs = 0;
+  let writeMs = 0;
   const transport = deps.transport
     ? (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
       calls.github += 1;
-      return deps.transport!(input, init);
+      const mark = Date.now();
+      try {
+        return await deps.transport!(input, init);
+      } finally {
+        writeMs += Date.now() - mark;
+      }
     }) as typeof fetch
     : undefined;
   const photos = deps.photos
     ? {
       async store(input: Parameters<CalibrationPhotoStore['store']>[0]) {
         calls.cloudinary += 1;
-        return deps.photos!.store(input);
+        const mark = Date.now();
+        try {
+          return await deps.photos!.store(input);
+        } finally {
+          uploadMs += Date.now() - mark;
+        }
       },
     }
     : undefined;
   try {
     const recorded = await writeIntake(env, user as AuthenticatedUser, prepared, { ...deps, transport, photos });
     return previewOf(prepared, {
-      ...recorded,
-      timings: { ...prepared.timings, writeMs: Date.now() - writeStarted, totalMs: Date.now() - started },
+      disposition: recorded.disposition,
+      recordId: recorded.recordId,
+      photoArchive: recorded.photoArchive,
+      severityApproval: recorded.severityApproval,
+      cause: recorded.cause,
+      timings: { ...prepared.timings, validateMs, uploadMs, writeMs, verifyMs: recorded.verifyMs, totalMs: Date.now() - started },
       calls,
     });
   } catch {
@@ -179,7 +200,7 @@ export async function registerHumanIntake(
       disposition: 'error_recuperable',
       photoArchive: 'pendiente',
       severityApproval: 'propuesto',
-      timings: { ...prepared.timings, writeMs: Date.now() - writeStarted, totalMs: Date.now() - started },
+      timings: { ...prepared.timings, validateMs, uploadMs, writeMs, verifyMs: 0, totalMs: Date.now() - started },
       calls,
     });
   }
@@ -193,22 +214,29 @@ export async function composeIntake(
   if (isAgentIntake(body) || isAgentIntake(body.corrections)) throw new IntakeAccessError('rejected');
   const text = typeof body.text === 'string' ? body.text.trim() : '';
   if (!text || text.length > TEXT_LIMIT) throw new IntakeAccessError('invalid');
-  const started = Date.now();
   const images = decodePhotos(body.photos);
-  const privacyStarted = Date.now();
+  let validateMs = 0;
+  let privacyMs = 0;
   let withheld = 0;
   const shas: string[] = [];
   for (const bytes of images) {
+    const validateStarted = Date.now();
     try {
       const checked = validateCalibrationImage(bytes);
+      validateMs += Date.now() - validateStarted;
       shas.push(checked.sha256);
+      const privacyStarted = Date.now();
       if (imageContainsPersonalMetadata(bytes)) withheld += 1;
+      privacyMs += Date.now() - privacyStarted;
     } catch {
+      validateMs += Date.now() - validateStarted;
       withheld += 1;
     }
   }
+  const extractStarted = Date.now();
   const extracted = extractHumanIntake(text, images.length, shas.join(','));
   const draft = applyIntakeCorrections(extracted, readIntakeCorrections(body.corrections));
+  const extractMs = Date.now() - extractStarted;
   let suggestion: ModelSuggestion | null = null;
   let model = 0;
   if (draft.gaps.length > 0 && String(env.CALIBRATION_INTAKE_MODEL ?? '') === 'on' && deps.model) {
@@ -222,7 +250,7 @@ export async function composeIntake(
     privacyWithheld: withheld,
     suggestion,
     calls: { github: 0, cloudinary: 0, model },
-    timings: { extractMs: privacyStarted - started, privacyMs: Date.now() - privacyStarted },
+    timings: { extractMs, validateMs, privacyMs },
   };
 }
 
@@ -239,10 +267,10 @@ async function writeIntake(
     repairArchive?: RepairArchive;
     commercialArchive?: CommercialArchive;
   },
-): Promise<Pick<IntakePreview, 'disposition' | 'recordId' | 'photoArchive' | 'severityApproval' | 'cause'>> {
+): Promise<Pick<IntakePreview, 'disposition' | 'recordId' | 'photoArchive' | 'severityApproval' | 'cause'> & { verifyMs: number }> {
   const draft = prepared.draft;
   if (env.CALIBRATION_INGEST_ENABLED !== 'false' || env.DB_SYNCHRONIZE !== 'false') {
-    return { disposition: 'error_recuperable', photoArchive: 'pendiente', severityApproval: 'no_aplica' };
+    return { disposition: 'error_recuperable', photoArchive: 'pendiente', severityApproval: 'no_aplica', verifyMs: 0 };
   }
   if (draft.channel === 'af') {
     const report = await importCalibrationCase(env, afInput(draft, prepared.images), deps);
@@ -252,10 +280,10 @@ async function writeIntake(
     const report = await importCommercialQuote(env, cqInput(draft), deps);
     const photoArchive = prepared.images.length > 0 ? 'pendiente' as const : 'sin_fotografias' as const;
     if (report.result !== 'ok') {
-      return { disposition: report.status === 'already_exists' ? 'ya_existe' : report.category === 'partial' ? 'error_recuperable' : 'requiere_correccion', recordId: report.quoteId, photoArchive, severityApproval: 'no_aplica', cause: report.category };
+      return { disposition: report.status === 'already_exists' ? 'ya_existe' : report.category === 'partial' ? 'error_recuperable' : 'requiere_correccion', recordId: report.quoteId, photoArchive, severityApproval: 'no_aplica', cause: report.category, verifyMs: 0 };
     }
     const saved = report.status === 'already_exists' ? 'ya_existe' : photoArchive === 'pendiente' ? 'evidencia_pendiente' : 'registrado';
-    return { disposition: saved, recordId: report.quoteId, photoArchive, severityApproval: 'no_aplica' };
+    return { disposition: saved, recordId: report.quoteId, photoArchive, severityApproval: 'no_aplica', verifyMs: 0 };
   }
   const report = await importRepairQuote(env, rqInput(draft), deps);
   const photos = prepared.images.length > 0 ? 'pending_private_archive' : 'not_provided';
@@ -274,7 +302,7 @@ async function finish(
   user: AuthenticatedUser,
   env: NodeJS.ProcessEnv,
   files: SeverityFiles | undefined,
-): Promise<Pick<IntakePreview, 'disposition' | 'recordId' | 'photoArchive' | 'severityApproval' | 'cause'>> {
+): Promise<Pick<IntakePreview, 'disposition' | 'recordId' | 'photoArchive' | 'severityApproval' | 'cause'> & { verifyMs: number }> {
   const photoArchive = photos === 'archived_private' ? 'archivado' : photos === 'not_provided' ? 'sin_fotografias' : 'pendiente';
   if (!ok) {
       return {
@@ -283,6 +311,7 @@ async function finish(
         photoArchive,
         severityApproval: 'no_aplica',
         cause,
+        verifyMs: 0,
       };
   }
   const reviewed = (severity?.items ?? []).flatMap((item) => {
@@ -291,7 +320,9 @@ async function finish(
     return [{ lineId: item.lineId, annotationId: item.annotationId, level }];
   });
   let severityApproval: IntakePreview['severityApproval'] = reviewed.length > 0 ? 'propuesto' : 'no_aplica';
+  let verifyMs = 0;
   if (reviewed.length > 0 && files && recordId) {
+    const verifyStarted = Date.now();
     try {
       const approved = await approveIntakeSummary(files, env, user, {
         subjectId: recordId,
@@ -301,14 +332,16 @@ async function finish(
       severityApproval = approved.complete ? 'validado' : 'propuesto';
     } catch {
       severityApproval = 'propuesto';
+    } finally {
+      verifyMs = Date.now() - verifyStarted;
     }
   }
-  if (status === 'already_exists') return { disposition: 'ya_existe', recordId, photoArchive, severityApproval };
-  if (photoArchive === 'pendiente') return { disposition: 'evidencia_pendiente', recordId, photoArchive, severityApproval };
+  if (status === 'already_exists') return { disposition: 'ya_existe', recordId, photoArchive, severityApproval, verifyMs };
+  if (photoArchive === 'pendiente') return { disposition: 'evidencia_pendiente', recordId, photoArchive, severityApproval, verifyMs };
   if (enriched === false || severityApproval === 'propuesto') {
-    return { disposition: 'enriquecimiento_pendiente', recordId, photoArchive, severityApproval };
+    return { disposition: 'enriquecimiento_pendiente', recordId, photoArchive, severityApproval, verifyMs };
   }
-  return { disposition: 'registrado', recordId, photoArchive, severityApproval };
+  return { disposition: 'registrado', recordId, photoArchive, severityApproval, verifyMs };
 }
 
 function lineId(index: number): string {
