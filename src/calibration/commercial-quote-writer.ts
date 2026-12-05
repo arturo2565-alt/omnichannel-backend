@@ -5,6 +5,7 @@ import {
   type CalibrationAccessToken,
 } from './calibration-github-writer';
 import { colorCommercialPathAllowed } from './color-annotation';
+import { paintScopeCommercialPathAllowed } from './paint-scope-annotation';
 import {
   COMMERCIAL_QUOTE_ID,
   COMMERCIAL_SCHEMA_VERSION,
@@ -85,7 +86,7 @@ export function commercialQuotePath(quoteId: string): string {
 
 export function assertCommercialRequestPath(path: string): void {
   const bare = path.split('?')[0];
-  if (BLOCKED.some((needle) => bare.includes(needle)) || (!COMMERCIAL_PATH.test(bare) && !colorCommercialPathAllowed(bare))) {
+  if (BLOCKED.some((needle) => bare.includes(needle)) || (!COMMERCIAL_PATH.test(bare) && !colorCommercialPathAllowed(bare) && !paintScopeCommercialPathAllowed(bare))) {
     throw new CalibrationConflictError('Commercial import refused a visual path');
   }
 }

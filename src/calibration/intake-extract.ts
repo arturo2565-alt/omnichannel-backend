@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { classifyPaintScope, unknownPaintScope, type PaintScopeReading } from './paint-scope';
 import { interpretColorStatement } from './color-import';
 import { AGENT_INTAKE_ORIGIN, HUMAN_INTAKE_ORIGIN, isAgentIntake } from './intake-origin';
 
@@ -147,6 +148,7 @@ export type IntakeDraft = {
   totalMxn: number | null;
   conditions: string[];
   service: IntakeService | null;
+  paintScope: PaintScopeReading;
   gaps: string[];
   notes: string[];
   sourceKey: string;
@@ -224,6 +226,7 @@ export function extractHumanIntake(text: string, photoCount: number, photoMark: 
     totalMxn,
     conditions,
     service,
+    paintScope: classifyPaintScope(body),
     gaps: unique(gaps),
     notes,
     sourceKey: sourceKey(body, photoMark),
@@ -316,6 +319,7 @@ export function reviewTokenOf(draft: IntakeDraft, photoShas: readonly string[]):
     totalMxn: draft.totalMxn,
     conditions: draft.conditions,
     service: draft.service,
+    paintScope: draft.paintScope,
     sourceKey: draft.sourceKey,
     photoShas,
   })).digest('hex');
@@ -949,6 +953,7 @@ function emptyDraft(photoMark: string, gaps: string[]): IntakeDraft {
     totalMxn: null,
     conditions: [],
     service: null,
+    paintScope: unknownPaintScope(),
     gaps,
     notes: [],
     sourceKey: sourceKey('', photoMark),

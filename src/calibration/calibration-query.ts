@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { evidenceByteTarget, evidenceIndexPath, evidenceReviewMatches, presentEvidenceItems } from './evidence-link';
 import { presentSeverityCatalog, presentSeverityIndex, severitySubjectPath, severityZoneForLine } from './severity-annotation';
 import { colorSubjectPath, presentColorIndex } from './color-annotation';
+import { paintScopeSubjectPath, presentPaintScope, type PaintScopeView } from './paint-scope-annotation';
+import type { PaintCategory } from './paint-scope';
 import { presentVehicle, type VehiclePresentation } from './vehicle-presentation';
 
 export { calibrationQueryAccess } from './calibration-access';
@@ -58,6 +60,7 @@ export type QueryList = {
   archive?: string;
   service?: string;
   evidence?: string;
+  paintCategory?: string;
 };
 
 export function calibrationPhotoManifestPath(caseId: string, photoId: string): string | null {
@@ -88,7 +91,8 @@ export function calibrationPathAllowed(path: string): boolean {
     || path === 'data/annotations/color/index.json'
     || /^data\/annotations\/color\/visual\/AF-\d{6}\/index\.json$/.test(path)
     || /^data\/annotations\/color\/repairs\/RQ-\d{6}\/index\.json$/.test(path)
-    || /^data\/annotations\/color\/commercial\/CQ-\d{6}\/index\.json$/.test(path);
+    || /^data\/annotations\/color\/commercial\/CQ-\d{6}\/index\.json$/.test(path)
+    || /^data\/annotations\/paint-scope\/commercial\/CQ-\d{6}\/index\.json$/.test(path);
 }
 
 export async function readCalibrationSummary(archive: CalibrationArchive) {
@@ -155,6 +159,7 @@ export async function readCalibrationCase(archive: CalibrationArchive, caseId: s
 export async function listCalibrationOpportunities(archive: CalibrationArchive, query: QueryList) {
   const page = readPage(query, QUOTE_ID);
   const service = readServiceFilter(query.service);
+  const paintCategory = readPaintCategoryFilter(query.paintCategory);
   const commercial = await readCommercialIndex(archive);
   const records: {
     headQuoteId: string;
@@ -167,12 +172,16 @@ export async function listCalibrationOpportunities(archive: CalibrationArchive, 
     year: number | null;
     presentation: VehiclePresentation;
     quotedMxn: number | null;
+    currentColor: string | null;
+    paintScope: PaintScopeView | null;
   }[] = [];
   for (const row of commercial.rows.slice(0, CALIBRATION_QUERY_SCAN_LIMIT)) {
     const detail = await readOpportunity(archive, row);
     if (!detail) continue;
     if (service && detail.service !== service) continue;
     const head = detail.revisions[detail.revisions.length - 1];
+    const paintScope = head ? await readPaintScopeView(archive, head.id) : null;
+    if (paintCategory && paintScope?.category !== paintCategory) continue;
     if (!matchesQuery(page.q, [
       detail.headQuoteId,
       detail.opportunityKey,
@@ -193,6 +202,8 @@ export async function listCalibrationOpportunities(archive: CalibrationArchive, 
       year: head?.year ?? null,
       presentation: head?.presentation ?? presentVehicle({}),
       quotedMxn: head?.quotedMxn ?? null,
+      currentColor: head?.currentColor ?? null,
+      paintScope,
     });
   }
   return paginate(records, page, commercial.truncated);
@@ -378,7 +389,7 @@ export async function readCalibrationQuote(archive: CalibrationArchive, quoteId:
   return {
     ...detail,
     revisions: await Promise.all(detail.revisions.map(async (revision) => (
-      withColorAnnotation(archive, revision, revision.id)
+      withPaintScope(archive, await withColorAnnotation(archive, revision, revision.id), revision.id)
     ))),
   };
 }
@@ -451,6 +462,19 @@ export async function readCalibrationPhoto(
   const actual = createHash('sha256').update(bytes).digest('hex');
   if (actual !== manifest.locator.sha256) throw new CalibrationQueryError('unavailable');
   return { mime: manifest.mime, bytes };
+}
+
+async function withPaintScope<T>(archive: CalibrationArchive, record: T, subjectId: string): Promise<T & { paintScope: PaintScopeView | null }> {
+  return { ...record, paintScope: await readPaintScopeView(archive, subjectId) };
+}
+
+async function readPaintScopeView(archive: CalibrationArchive, subjectId: string): Promise<PaintScopeView | null> {
+  try {
+    const text = await readText(archive, paintScopeSubjectPath(subjectId));
+    return text ? presentPaintScope(text, subjectId) : null;
+  } catch {
+    return null;
+  }
 }
 
 async function withColorAnnotation<T>(archive: CalibrationArchive, record: T, subjectId: string): Promise<T & { colorAnnotation: ReturnType<typeof presentColorIndex>[number] | null }> {
@@ -1012,6 +1036,14 @@ function readEvidenceFilter(value: string | undefined): RepairWorkItem['evidence
 function readArchiveFilter(value: string | undefined): string | null {
   if (value == null || value === '') return null;
   if (!ARCHIVE.has(value)) throw new CalibrationQueryError('invalid');
+  return value;
+}
+
+function readPaintCategoryFilter(value: string | undefined): PaintCategory | null {
+  if (value == null || value === '') return null;
+  if (value !== 'exterior_repaint' && value !== 'exterior_with_interiors' && value !== 'color_change_full') {
+    throw new CalibrationQueryError('invalid');
+  }
   return value;
 }
 

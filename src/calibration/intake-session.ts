@@ -25,6 +25,8 @@ import type { ColorImportReport } from './color-import';
 import { approveIntakeSummary, SeverityError, type SeverityFiles, type SeverityLevel } from './severity-annotation';
 import type { SeverityRequest } from './severity-import';
 import { openSeverityFiles } from './severity-review.module';
+import { importPaintScope } from './paint-scope-annotation';
+import { openPaintScopeFiles } from './paint-scope-review.module';
 
 /**
  * Prepara y registra un expediente humano por vez.
@@ -61,6 +63,7 @@ export type IntakePreview = {
   totalMxn: number | null;
   conditions: string[];
   service: IntakeDraft['service'];
+  paintScope: IntakeDraft['paintScope'];
   gaps: string[];
   notes: string[];
   sourceKey: string;
@@ -298,6 +301,7 @@ async function writeIntake(
       return { disposition: report.status === 'already_exists' ? 'ya_existe' : report.category === 'partial' ? 'error_recuperable' : 'requiere_correccion', recordId: report.quoteId, photoArchive, severityApproval: 'no_aplica', colorRecord: 'no_aplica', cause: report.category, verifyMs: 0 };
     }
     const colorRecord = commercialColorRecord(draft, report.color);
+    if (report.quoteId) await recordPaintScope(env, deps.transport, report.quoteId, draft);
     const saved = report.status === 'already_exists' ? 'ya_existe' : photoArchive === 'pendiente' ? 'evidencia_pendiente' : colorRecord === 'pendiente' ? 'enriquecimiento_pendiente' : 'registrado';
     return {
       disposition: saved,
@@ -579,6 +583,19 @@ function normalizationNotes(draft: IntakeDraft): string[] {
   ));
 }
 
+async function recordPaintScope(
+  env: NodeJS.ProcessEnv,
+  transport: typeof fetch | undefined,
+  quoteId: string,
+  draft: IntakeDraft,
+): Promise<void> {
+  try {
+    await importPaintScope(openPaintScopeFiles(env, transport ?? fetch), quoteId, draft.paintScope);
+  } catch {
+    return;
+  }
+}
+
 function workScopeNotes(draft: IntakeDraft): string[] {
   return draft.lines.flatMap((line) => (
     line.scope
@@ -666,6 +683,7 @@ function previewOf(
     totalMxn: draft.totalMxn,
     conditions: draft.conditions,
     service: draft.service,
+    paintScope: draft.paintScope,
     gaps: draft.gaps,
     notes: draft.notes,
     sourceKey: draft.sourceKey,

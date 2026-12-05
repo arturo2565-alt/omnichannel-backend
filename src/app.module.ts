@@ -13,6 +13,7 @@ import { CalibrationQueryModule } from './calibration/calibration-query.module';
 import { EvidenceReviewModule } from './calibration/evidence-review.module';
 import { SeverityReviewModule } from './calibration/severity-review.module';
 import { ColorReviewModule } from './calibration/color-review.module';
+import { PaintScopeReviewModule } from './calibration/paint-scope-review.module';
 import { IntakeModule } from './calibration/intake.module';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
@@ -78,6 +79,7 @@ assertRemoteSynchronizeAllowed(
     EvidenceReviewModule,
     SeverityReviewModule,
     ColorReviewModule,
+    PaintScopeReviewModule,
     IntakeModule,
   ],
   controllers: [AppController, DebugController],
