@@ -1,4 +1,5 @@
 import { CALIBRATION_GITHUB_REPOSITORY } from './calibration-github-app';
+import { clearCalibrationReadCache } from './calibration-read-cache';
 import { validateHumanQuote } from './calibration-case';
 import { calibrationObservationFingerprint } from './calibration-engine';
 import {
@@ -308,6 +309,7 @@ export class CalibrationProbeWriter {
       const response = await this.request<GithubWrite>('PUT', pathname, payload);
       const receipt = response?.content?.sha ?? response?.commit?.sha;
       if (!receipt) throw new CalibrationWriteError('Missing commit receipt');
+      clearCalibrationReadCache();
       return receipt;
     } catch (err) {
       if (!sha && err instanceof CalibrationWriteError && err.kind === 'occupied') {

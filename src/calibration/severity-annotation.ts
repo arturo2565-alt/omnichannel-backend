@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
 import { calibrationQueryAccess } from './calibration-access';
+import { clearCalibrationReadCache } from './calibration-read-cache';
 
 /**
  * Anotación severity-v1 por pieza. No reescribe el expediente ni el precio.
@@ -902,6 +903,7 @@ export class SeverityGithub implements SeverityFiles {
     if (!response.ok) throw new SeverityError('rejected');
     const payload = await response.json() as { commit?: { sha?: string } };
     if (!payload.commit?.sha) throw new SeverityError('rejected');
+    clearCalibrationReadCache();
     return payload.commit.sha;
   }
 

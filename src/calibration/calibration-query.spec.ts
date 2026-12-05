@@ -23,8 +23,14 @@ import {
   type PhotoLocator,
 } from './calibration-query';
 import {
+  CALIBRATION_READ_CACHE_TTL_MS,
+  clearCalibrationReadCache,
+  readCalibrationCached,
+} from './calibration-read-cache';
+import {
   CalibrationQueryGithub,
   fetchPrivatePhoto,
+  liveCalibrationArchive,
   mintCalibrationReadToken,
 } from './calibration-query-source';
 import { CalibrationQueryController, CalibrationQueryService } from './calibration-query.module';
@@ -539,6 +545,62 @@ describe('consulta de calibración', () => {
         CALIBRATION_GITHUB_APP_PRIVATE_KEY: pem,
       }, async () => new Response(JSON.stringify(body), { status: 201 }))).rejects.toThrow('could not be read');
     }
+  });
+
+  it('dos consultas simultáneas leen cada archivo una sola vez y una escritura obliga a releer', async () => {
+    clearCalibrationReadCache();
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const pem = privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
+    const gets: string[] = [];
+    const transport = async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(init?.method) === 'POST') return new Response(JSON.stringify(readTokenBody()), { status: 201 });
+      gets.push(String(input));
+      return new Response(JSON.stringify({ content: Buffer.from('{"ok":true}').toString('base64') }), { status: 200 });
+    };
+    const env = {
+      CALIBRATION_GITHUB_APP_ID: '123',
+      CALIBRATION_GITHUB_INSTALLATION_ID: '456',
+      CALIBRATION_GITHUB_APP_PRIVATE_KEY: pem,
+      CALIBRATION_GITHUB_REPOSITORY: 'arturo2565-alt/pegazuz-calibration-data',
+    };
+    try {
+      const left = liveCalibrationArchive(env, transport);
+      const right = liveCalibrationArchive(env, transport);
+      const [first, second] = await Promise.all([
+        left.read('data/index.json'),
+        right.read('data/index.json'),
+      ]);
+      expect(first).toContain('ok');
+      expect(second).toContain('ok');
+      expect(gets).toHaveLength(1);
+      expect(await left.read('data/index.json')).toContain('ok');
+      expect(gets).toHaveLength(1);
+      clearCalibrationReadCache();
+      expect(await right.read('data/index.json')).toContain('ok');
+      expect(gets).toHaveLength(2);
+    } finally {
+      clearCalibrationReadCache();
+    }
+  });
+
+  it('un archivo que GitHub rechaza no queda memorizado', async () => {
+    clearCalibrationReadCache();
+    let now = 1_000;
+    let calls = 0;
+    let fail = true;
+    const load = async () => {
+      calls += 1;
+      if (fail) throw new Error('Calibration archive could not be read');
+      return '{"ok":true}';
+    };
+    await expect(readCalibrationCached('data/cases/AF-000032.json', load, () => now)).rejects.toThrow('could not be read');
+    fail = false;
+    await expect(readCalibrationCached('data/cases/AF-000032.json', load, () => now)).resolves.toContain('ok');
+    expect(calls).toBe(2);
+    now += CALIBRATION_READ_CACHE_TTL_MS;
+    await expect(readCalibrationCached('data/cases/AF-000032.json', load, () => now)).resolves.toContain('ok');
+    expect(calls).toBe(3);
+    clearCalibrationReadCache();
   });
 
   it('no devuelve la URL firmada de Cloudinary', async () => {

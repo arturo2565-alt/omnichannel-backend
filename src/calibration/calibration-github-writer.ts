@@ -4,6 +4,8 @@
  * CAL-006 reads the index and reconciles a partial index write. It still does
  * not open a route or embed a credential.
  */
+import { clearCalibrationReadCache } from './calibration-read-cache';
+
 export type CalibrationCaseInput = {
   case_id: string;
   source: { source_case_key: string; kind: string };
@@ -277,6 +279,7 @@ export class CalibrationGithubWriter {
     try {
       const response = await this.request<GithubWrite>('PUT', path, payload);
       if (!response?.commit?.sha) throw new CalibrationWriteError('Missing commit receipt');
+      clearCalibrationReadCache();
       return response.commit.sha;
     } catch (err) {
       if (!sha && err instanceof CalibrationWriteError && err.kind === 'occupied') {

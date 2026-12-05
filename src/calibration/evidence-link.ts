@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
 import { calibrationQueryAccess } from './calibration-access';
 import { CalibrationWriteError, classifyGithubFailure } from './calibration-github-writer';
+import { clearCalibrationReadCache } from './calibration-read-cache';
 import { imageContainsPersonalMetadata, validateCalibrationImage } from './calibration-image-archive.service';
 import { evidencePublicId, type EvidencePhotoReceipt } from './evidence-cloudinary';
 
@@ -368,6 +369,7 @@ export class EvidenceGithub implements EvidenceFiles {
     }
     const payload = await response.json() as { commit?: { sha?: string } };
     if (!payload.commit?.sha) throw new CalibrationWriteError('Missing commit receipt');
+    clearCalibrationReadCache();
     return payload.commit.sha;
   }
 

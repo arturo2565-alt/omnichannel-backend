@@ -1,6 +1,7 @@
 import { createHash, createSign } from 'node:crypto';
 import { v2 as cloudinary } from 'cloudinary';
 import { readGithubAppConfig } from './calibration-github-app';
+import { readCalibrationCached } from './calibration-read-cache';
 import {
   calibrationPathAllowed,
   type CalibrationArchive,
@@ -158,7 +159,7 @@ export function liveCalibrationArchive(env: NodeJS.ProcessEnv, transport: typeof
     return cached.token;
   }, transport);
   return {
-    read: (path) => github.read(path),
+    read: (path) => readCalibrationCached(path, () => github.read(path)),
     photo: (locator) => fetchPrivatePhoto(locator, transport, (item) => signAuthenticatedDelivery(env, item)),
   };
 }

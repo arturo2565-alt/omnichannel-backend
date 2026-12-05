@@ -4,6 +4,7 @@ import {
   classifyGithubFailure,
   type CalibrationAccessToken,
 } from './calibration-github-writer';
+import { clearCalibrationReadCache } from './calibration-read-cache';
 import {
   REPAIR_QUOTE_ID,
   REPAIR_SCHEMA_VERSION,
@@ -464,6 +465,7 @@ export class RepairGithubWriter implements RepairArchive {
       const response = await this.request<GithubWrite>('PUT', path, payload);
       if (!response?.commit?.sha)
         throw new CalibrationWriteError('Missing commit receipt');
+      clearCalibrationReadCache();
       return response.commit.sha;
     } catch (err) {
       if (

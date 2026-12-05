@@ -4,6 +4,7 @@ import {
   classifyGithubFailure,
   type CalibrationAccessToken,
 } from './calibration-github-writer';
+import { clearCalibrationReadCache } from './calibration-read-cache';
 import { colorCommercialPathAllowed } from './color-annotation';
 import { paintScopeCommercialPathAllowed } from './paint-scope-annotation';
 import {
@@ -326,6 +327,7 @@ export class CommercialGithubWriter implements CommercialArchive {
     try {
       const response = await this.request<GithubWrite>('PUT', path, payload);
       if (!response?.commit?.sha) throw new CalibrationWriteError('Missing commit receipt');
+      clearCalibrationReadCache();
       return response.commit.sha;
     } catch (err) {
       if (!sha && err instanceof CalibrationWriteError && err.kind === 'occupied') {

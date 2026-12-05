@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
 import { calibrationQueryAccess } from './calibration-access';
+import { clearCalibrationReadCache } from './calibration-read-cache';
 
 /**
  * Anotación color-v1 del vehículo. No reescribe el expediente ni el precio.
@@ -629,6 +630,7 @@ export class ColorGithub implements ColorFiles {
     if (!response.ok) throw new ColorError('rejected');
     const payload = await response.json() as { commit?: { sha?: string } };
     if (!payload.commit?.sha) throw new ColorError('rejected');
+    clearCalibrationReadCache();
     return payload.commit.sha;
   }
 

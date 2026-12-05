@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
 import { calibrationQueryAccess } from './calibration-access';
+import { clearCalibrationReadCache } from './calibration-read-cache';
 import {
   paintCategory,
   type PaintBodywork,
@@ -342,6 +343,7 @@ export class PaintScopeGithub implements PaintScopeFiles {
     if (!response.ok) throw new PaintScopeError('rejected');
     const payload = await response.json() as { commit?: { sha?: string } };
     if (!payload.commit?.sha) throw new PaintScopeError('rejected');
+    clearCalibrationReadCache();
     return payload.commit.sha;
   }
 

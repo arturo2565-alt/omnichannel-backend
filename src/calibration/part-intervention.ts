@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
 import { CalibrationGithubApp, readGithubAppConfig, type GithubInstallationGrant } from './calibration-github-app';
+import { clearCalibrationReadCache } from './calibration-read-cache';
 import type { IntakeDraft, IntakePriceBasis, IntakeReplacementKind, IntakeSeverity, IntakeViability } from './intake-extract';
 
 /**
@@ -275,6 +276,7 @@ class InterventionGithub implements InterventionFiles {
     if (!response.ok) throw new InterventionError('rejected');
     const payload = await response.json() as { commit?: { sha?: string } };
     if (!payload.commit?.sha) throw new InterventionError('rejected');
+    clearCalibrationReadCache();
     return payload.commit.sha;
   }
 
