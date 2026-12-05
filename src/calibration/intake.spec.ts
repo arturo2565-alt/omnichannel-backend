@@ -905,6 +905,61 @@ describe('CAL-038 piezas fuera de catálogo', () => {
     expect(noise.gaps).toContain('extraccion_insuficiente');
   });
 
+  it('no descarta una partida con precio ni completa el total con las demás', async () => {
+    const text = [
+      'Mazda 3 2015 rojo',
+      'Reparación y pintura de fascia delantera daño leve: $3,800',
+      'Reparación y pintura de estribo derecho daño medio: $2,900',
+      'Barnizado de marco de puerta izquierda: $1,500',
+      'Reparación y pintura de estribo o salpicadera: $900',
+      '$700',
+    ].join('\n');
+    const draft = extractHumanIntake(text, 1, 'parcial');
+    expect(draft.lines.map((line) => [line.part, line.priceMxn, line.partNormalization])).toEqual([
+      ['fascia delantera', 3800, 'canonical'],
+      ['estribo derecho', 2900, 'pending'],
+    ]);
+    expect(draft.totalMxn).toBeNull();
+    expect(draft.gaps).toEqual(expect.arrayContaining(['tratamiento_incompatible', 'pieza_ambigua', 'partida_no_leida']));
+    expect(draft.notes.join('\n')).toMatch(/Barnizado de marco de puerta izquierda: \$1,500/);
+    expect(draft.notes.join('\n')).toMatch(/estribo o salpicadera/);
+    expect(draft.notes.join('\n')).toMatch(/\$700/);
+    expect(draft.notes.join('\n')).toMatch(/no se calcula con las partidas restantes/);
+
+    const declared = extractHumanIntake(`${text}\nTotal: $6,700\n`, 1, 'parcial-total');
+    expect(declared.lines).toHaveLength(2);
+    expect(declared.totalMxn).toBe(6700);
+    expect(declared.gaps).toContain('extraccion_incompleta');
+    expect(declared.notes.join('\n')).toMatch(/importe sin interpretar/);
+
+    const env = stagingEnv();
+    const photos = photosOf([minimalDecodablePng([9, 9, 9])]);
+    const prepared = await prepareHumanIntake(env, owner, { text, photos });
+    expect(prepared.disposition).toBe('requiere_correccion');
+    expect(prepared.totalMxn).toBeNull();
+    const route = routed();
+    const blocked = await registerHumanIntake(env, owner, {
+      text,
+      photos,
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T18:30:00.000Z' });
+    expect(blocked.disposition).toBe('requiere_correccion');
+    expect(blocked.recordId).toBeUndefined();
+    expect([...route.github.files.keys()].filter((path) => path.startsWith('data/cases/AF-') && path !== 'data/cases/AF-000001.json')).toEqual([]);
+
+    const clear = extractHumanIntake([
+      'Mazda 3 2015 rojo',
+      'Reparación y pintura de fascia delantera daño leve: $3,800',
+      'Reparación y pintura de estribo derecho daño medio: $2,900.00',
+      'Total: $6,700',
+    ].join('\n'), 1, 'claras');
+    expect(clear.lines.map((line) => line.part)).toEqual(['fascia delantera', 'estribo derecho']);
+    expect(clear.lines[1].partNormalization).toBe('pending');
+    expect(clear.totalMxn).toBe(6700);
+    expect(clear.gaps).toEqual([]);
+  });
+
   it('solo acepta una propuesta de modelo cuando el texto la sostiene', async () => {
     const source = 'Pieza: estribo derecho\nReparación y pintura\n$2,900';
     expect(readGroundedExtraction({

@@ -198,9 +198,21 @@ export function extractHumanIntake(text: string, photoCount: number, photoMark: 
   const service = readService(body, colors.colors.requested);
   const channel = chooseChannel(body, lines.length, photoCount, service);
   if (channel === 'ambiguous') gaps.push('canal_ambiguo');
-  const totalMxn = declaredTotal.conflict || declaredTotal.cents
+  const lost = gaps.some((gap) => LOST_LINE.has(gap));
+  const withhold = lost && lines.length > 0 && declaredTotal.value == null && !declaredTotal.conflict && !declaredTotal.cents;
+  const totalMxn = declaredTotal.conflict || declaredTotal.cents || withhold
     ? null
     : resolveTotal(lines, declaredTotal.value, service != null, gaps, notes);
+  if (withhold) {
+    notes.push('Hay una partida con importe que no pudo interpretarse. El total no se calcula con las partidas restantes.');
+  }
+  if (lost && lines.length > 0 && declaredTotal.value != null && !declaredTotal.conflict && !declaredTotal.cents) {
+    const sum = lines.reduce((total, line) => total + line.priceMxn, 0);
+    if (sum === declaredTotal.value) {
+      gaps.push('extraccion_incompleta');
+      notes.push('El total declarado coincide solo con las partidas leídas. Quedó un importe sin interpretar.');
+    }
+  }
   const explained = gaps.some((gap) => gap === 'precio_no_entero' || gap === 'pieza_ambigua' || gap === 'tratamiento_incompatible' || gap === 'sin_precio' || gap === 'sin_tratamiento');
   if (lines.length === 0 && service == null && !explained) gaps.push('extraccion_insuficiente');
   const draft: IntakeDraft = {
@@ -628,6 +640,13 @@ function readLines(text: string, gaps: string[], notes: string[]): IntakeLine[] 
       notes.push(`No se pudo interpretar la pieza en: ${clip(line)}`);
       continue;
     }
+    const unknown = phrased == null ? unknownWork(line) : null;
+    if (unknown) {
+      close();
+      gaps.push('tratamiento_incompatible');
+      notes.push(`El tratamiento de ${unknown} no corresponde a reparación, pintura, reemplazo ni montaje. No se pudo interpretar: ${clip(line)}`);
+      continue;
+    }
     const part = phrased ?? matchPart(line);
     if (part) {
       close();
@@ -648,13 +667,13 @@ function readLines(text: string, gaps: string[], notes: string[]): IntakeLine[] 
       }
       continue;
     }
-    if (unknownWork(line)) {
-      close();
-      gaps.push('tratamiento_incompatible');
-      notes.push(`El tratamiento de ${unknownWork(line)} no corresponde a reparación, pintura, reemplazo ni montaje. Corrígelo antes de registrar.`);
+    const stray = readMoney(line);
+    if (stray && (current?.priceMxn != null || (!current && blocks.length > 0))) {
+      gaps.push('partida_no_leida');
+      notes.push(`No se pudo interpretar la partida en: ${clip(line)}`);
       continue;
     }
-    if (/\d{1,2}:\d{2}/.test(line) && readMoney(line) == null && naturalVehicle(line) == null) continue;
+    if (/\d{1,2}:\d{2}/.test(line) && stray == null && naturalVehicle(line) == null) continue;
     if (!current) continue;
     current.raw = `${current.raw}\n${line}`;
     const treatment = treatmentOf(line);
@@ -674,13 +693,17 @@ function readLines(text: string, gaps: string[], notes: string[]): IntakeLine[] 
     if (block.cents) {
       gaps.push('precio_no_entero');
       notes.push(`El importe de ${block.part} tiene centavos. El contrato solo admite pesos enteros.`);
-    } else if (block.priceMxn == null) gaps.push('sin_precio');
+    } else if (block.priceMxn == null) {
+      gaps.push('sin_precio');
+      notes.push(`No se pudo interpretar el importe en: ${clip(block.raw)}`);
+    }
     if (block.treatment == null) {
       if (unmappedTreatment(block.raw)) {
         gaps.push('tratamiento_incompatible');
-        notes.push(`El tratamiento de ${block.part} no corresponde a reparación, pintura, reemplazo ni montaje. Corrígelo antes de registrar.`);
+        notes.push(`El tratamiento de ${block.part} no corresponde a reparación, pintura, reemplazo ni montaje. No se pudo interpretar: ${clip(block.raw)}`);
       } else {
         gaps.push('sin_tratamiento');
+        notes.push(`No se pudo interpretar el tratamiento en: ${clip(block.raw)}`);
       }
     }
     if (block.treatment != null && block.priceMxn != null) {
@@ -811,6 +834,7 @@ function readMoney(line: string): { kind: 'amount'; amount: number } | { kind: '
   return { kind: 'amount', amount };
 }
 
+const LOST_LINE = new Set(['pieza_ambigua', 'tratamiento_incompatible', 'precio_no_entero', 'sin_precio', 'sin_tratamiento', 'partida_no_leida']);
 const PART_STOP = /\s*(?:,\s*)?(?:incluyendo|incluye\b|da[nñ]o\b|medio(?:[\s-]+(?:leve|fuerte))?|leve|fuerte)\b|:\s*\$|\$|\bmxn\b/i;
 const LED_PART = /(?:reparaci[oó]n y pintura|restauraci[oó]n y pintura|montaje y pintura|(?:sustituci[oó]n|reemplazo|cambio)(?: y pintura)?|pintura|reparaci[oó]n|hojalater[ií]a)\s+de\s+(.+)/i;
 const LEADING_PART = /^(.+?)\s+(?:reparaci[oó]n y pintura|restauraci[oó]n y pintura|montaje y pintura|(?:sustituci[oó]n|reemplazo|cambio)(?: y pintura)?|pintura|reparaci[oó]n|hojalater[ií]a)\b/i;
@@ -843,7 +867,7 @@ function cutPart(raw: string): string | 'ambiguous' | null {
 }
 
 function unknownWork(line: string): string | null {
-  if (treatmentOf(line) || matchPart(line) || phrasePart(line)) return null;
+  if (treatmentOf(line) || phrasePart(line)) return null;
   if (readMoney(line)?.kind !== 'amount') return null;
   const match = /^([\p{L}]{4,24})\s+de\s+(.+)/u.exec(line.trim());
   if (!match) return null;
