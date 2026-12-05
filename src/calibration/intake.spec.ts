@@ -1171,6 +1171,155 @@ describe('CAL-042 refacción y viabilidad', () => {
   });
 });
 
+const WHATSAPP_JETTA = [
+  'Volkswagen Jetta GLI MK6 2013, rojo.',
+  'Refacción de puerta trasera derecha: $4,500.',
+  'Montaje y pintura de puerta trasera derecha: $4,000.',
+  'Reparación y pintura de puerta delantera derecha, daño medio-fuerte: $4,500.',
+  'Reparación y pintura de salpicadera trasera derecha, daño fuerte: $6,500.',
+  'Total: $19,500 MXN.',
+  'Puerta trasera derecha daño fuerte viabilidad: no reparable',
+  'Se requiere sustituirla por una refacción genérica de alta calidad, sin daño.',
+  'El importe de la refacción es un precio estimado al cliente que incluye el incremento comercial de AutoFix por conseguirla. No es el costo real de compra del taller.',
+].join('\n');
+
+describe('CAL-042C negaciones de viabilidad', () => {
+  it('lee el texto de WhatsApp «no reparable» como non_repairable de la pieza original', () => {
+    const draft = extractHumanIntake(WHATSAPP_JETTA, 0, '');
+    expect(draft.gaps).toEqual([]);
+    expect(draft.totalMxn).toBe(19500);
+    expect(draft.lines.map((line) => [line.part, line.treatment, line.priceMxn])).toEqual([
+      ['puerta trasera derecha', 'replace', 4500],
+      ['puerta trasera derecha', 'mount_and_paint', 4000],
+      ['puerta delantera derecha', 'repair_paint', 4500],
+      ['salpicadera trasera derecha', 'repair_paint', 6500],
+    ]);
+    expect(draft.lines[0].priceMxn + draft.lines[1].priceMxn).toBe(8500);
+    expect(draft.lines[0]).toMatchObject({
+      charge: 'replacement_part',
+      severity: null,
+      replacementKind: 'generic_high_quality',
+      replacementCondition: 'new_undamaged',
+      priceBasis: 'customer_estimate',
+      commercialMarkupIncluded: true,
+    });
+    expect(draft.lines[1]).toMatchObject({ severity: 'fuerte', severityRole: 'original_zone', severitySource: 'human_declaration' });
+    expect(draft.zones).toEqual([
+      expect.objectContaining({
+        part: 'puerta trasera derecha',
+        viability: 'non_repairable',
+        originalSeverity: 'fuerte',
+        authorizedTreatment: 'replace',
+      }),
+    ]);
+    expect(JSON.stringify(draft)).not.toContain('acquisition_cost');
+  });
+
+  it('distingue negación, afirmación, incertidumbre y sustitución sin viabilidad', () => {
+    const door = (tail: string) => extractHumanIntake([
+      'Refacción de puerta trasera derecha: $4,500',
+      'Montaje y pintura de puerta trasera derecha: $4,000',
+      'Total: $8,500',
+      tail,
+    ].join('\n'), 0, tail);
+    expect(door('La puerta trasera derecha es irreparable.').zones[0].viability).toBe('non_repairable');
+    expect(door('La puerta trasera derecha no se puede reparar.').zones[0].viability).toBe('non_repairable');
+    expect(door('La puerta trasera derecha no puede repararse.').zones[0].viability).toBe('non_repairable');
+    expect(door('La puerta trasera derecha requiere sustitución por daño irrecuperable.').zones[0]).toMatchObject({
+      viability: 'non_repairable',
+      authorizedTreatment: 'replace',
+    });
+    expect(door('La puerta trasera derecha es reparable.').zones[0].viability).toBe('repairable');
+    expect(door('Puerta trasera derecha viabilidad incierta.').zones[0].viability).toBe('uncertain');
+    expect(door('Se requiere sustituir la puerta trasera derecha.').zones[0].viability).toBe('unknown');
+
+    const followUp = extractHumanIntake([
+      'Reparación y pintura de cofre, daño leve: $3,000',
+      'No se puede reparar.',
+      'Total: $3,000',
+    ].join('\n'), 0, 'seguir');
+    expect(followUp.gaps).toEqual([]);
+    expect(followUp.lines[0]).toMatchObject({ part: 'cofre', treatment: 'repair_paint', priceMxn: 3000, severity: 'leve', zoneViability: 'non_repairable' });
+
+    const aboutTheNewPart = door('La refacción no es reparable.');
+    expect(aboutTheNewPart.zones[0].viability).toBe('unknown');
+    expect(aboutTheNewPart.lines[0].severity).toBeNull();
+  });
+
+  it('bloquea una contradicción y acepta el texto corregido', async () => {
+    const env = stagingEnv();
+    const contradictory = [
+      'Reparación y pintura de cofre, daño leve: $3,000',
+      'El cofre es reparable.',
+      'El cofre no es reparable.',
+      'Total: $3,000',
+    ].join('\n');
+    const blocked = await prepareHumanIntake(env, owner, { text: contradictory });
+    expect(blocked.disposition).toBe('requiere_correccion');
+    expect(blocked.gaps).toContain('viabilidad_contradictoria');
+    expect(blocked.notes.join('\n')).toContain('Hay dos viabilidades distintas para cofre');
+    expect(blocked.lines[0].zoneViability).toBe('unknown');
+    expect(blocked.lines[0].priceMxn).toBe(3000);
+    const interventions = interventionMemory();
+    const refused = await registerHumanIntake(env, owner, {
+      text: contradictory,
+      reviewToken: blocked.reviewToken,
+      intakeReviewed: true,
+    }, { interventionFiles: interventions });
+    expect(refused.disposition).toBe('requiere_correccion');
+    expect(interventions.files.size).toBe(0);
+
+    const corrected = await prepareHumanIntake(env, owner, { text: [
+      'Reparación y pintura de cofre, daño leve: $3,000',
+      'El cofre no es reparable.',
+      'Total: $3,000',
+    ].join('\n') });
+    expect(corrected.disposition).toBe('listo_para_revisar');
+    expect(corrected.gaps).toEqual([]);
+    expect(corrected.lines[0].zoneViability).toBe('non_repairable');
+    expect(corrected.reviewToken).not.toBe(blocked.reviewToken);
+  });
+
+  it('guarda non_repairable en la anotación y repetir el registro no lo cambia', async () => {
+    const env = stagingEnv();
+    const route = routed();
+    const interventions = interventionMemory();
+    const prepared = await prepareHumanIntake(env, owner, { text: WHATSAPP_JETTA });
+    expect(prepared.disposition).toBe('listo_para_revisar');
+    expect(prepared.lines[0]).toMatchObject({ severity: null, zoneViability: 'non_repairable' });
+    expect(prepared.lines[1]).toMatchObject({ severity: 'fuerte', zoneViability: 'non_repairable' });
+    const saved = await registerHumanIntake(env, owner, {
+      text: WHATSAPP_JETTA,
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, severityFiles: route.severityFiles, interventionFiles: interventions, clock: () => '2026-12-04T18:00:00.000Z' });
+    expect(saved.recordId).toMatch(/^RQ-/);
+    const stored = JSON.parse([...interventions.files.values()][0]?.content ?? '{}');
+    const zone = stored.zones.find((item: { current: boolean }) => item.current);
+    expect(zone).toMatchObject({
+      viability: 'non_repairable',
+      original_severity: 'fuerte',
+      authorized_treatment: 'replace',
+      provenance: 'human_declaration',
+      authorization: 'authorized_intake',
+    });
+    expect(stored.parts.every((item: object) => !Object.prototype.hasOwnProperty.call(item, 'viability'))).toBe(true);
+    expect(stored.parts[0]).toMatchObject({ kind: 'generic_high_quality', condition: 'new_undamaged', price_basis: 'customer_estimate', amount_mxn: 4500 });
+    const quote = JSON.parse(route.github.files.get(`data/repairs/quotes/${saved.recordId}.json`)?.text ?? '{}');
+    expect(quote.lines.map((line: { prices: { quoted: { amount_mxn: number } } }) => line.prices.quoted.amount_mxn)).toEqual([4500, 4000, 4500, 6500]);
+    expect(quote.quoted_total_mxn).toBe(19500);
+    const again = await importPartIntervention(interventions, saved.recordId ?? '', extractHumanIntake(WHATSAPP_JETTA, 0, ''), owner);
+    expect(again.status).toBe('already_recorded');
+    const repeated = await registerHumanIntake(env, owner, {
+      text: WHATSAPP_JETTA,
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, severityFiles: route.severityFiles, interventionFiles: interventions, clock: () => '2026-12-04T18:00:00.000Z' });
+    expect(repeated.disposition).toBe('ya_existe');
+    expect(repeated.recordId).toBe(saved.recordId);
+  });
+});
+
 function interventionMemory(): InterventionFiles & { files: Map<string, { content: string; sha: string }> } {
   const files = new Map<string, { content: string; sha: string }>();
   return {

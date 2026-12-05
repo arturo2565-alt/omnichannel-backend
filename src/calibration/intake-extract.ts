@@ -213,6 +213,10 @@ export function extractHumanIntake(text: string, photoCount: number, photoMark: 
   if (colors.conflict) gaps.push('color_contradictorio');
   const intervention = enrichIntervention(body, readLines(body, gaps, notes));
   const lines = intervention.lines;
+  for (const part of intervention.conflicts) {
+    gaps.push('viabilidad_contradictoria');
+    notes.push(`Hay dos viabilidades distintas para ${part}. Corrige la declaración antes de registrar.`);
+  }
   const declaredTotal = readTotal(body);
   if (declaredTotal.cents) {
     gaps.push('precio_no_entero');
@@ -659,7 +663,7 @@ function readColors(text: string, vehicleColor: string | null, vehicleColorConfl
   };
 }
 
-function enrichIntervention(text: string, lines: IntakeLine[]): { lines: IntakeLine[]; zones: IntakeZone[] } {
+function enrichIntervention(text: string, lines: IntakeLine[]): { lines: IntakeLine[]; zones: IntakeZone[]; conflicts: string[] } {
   type Decision = {
     part: string;
     viability: IntakeViability | null;
@@ -670,6 +674,7 @@ function enrichIntervention(text: string, lines: IntakeLine[]): { lines: IntakeL
     priceBasis: IntakePriceBasis | null;
     markup: true | null;
     denyAcquisition: boolean;
+    viabilityConflict: boolean;
   };
   const decisions = new Map<string, Decision>();
   let lastPart: string | null = null;
@@ -687,6 +692,7 @@ function enrichIntervention(text: string, lines: IntakeLine[]): { lines: IntakeL
       priceBasis: null,
       markup: null,
       denyAcquisition: false,
+      viabilityConflict: false,
     };
     decisions.set(key, created);
     return created;
@@ -694,10 +700,15 @@ function enrichIntervention(text: string, lines: IntakeLine[]): { lines: IntakeL
   for (const raw of text.split(/\n/)) {
     const pieces = raw.split(/(?<=\.)\s+/).map((item) => item.trim()).filter(Boolean);
     for (const sentence of pieces) {
-      if (!sentence || isPricedWork(sentence) || /^total\b/i.test(sentence)) continue;
+      if (!sentence || /^total\b/i.test(sentence)) continue;
+      if (isPricedWork(sentence)) {
+        const priced = matchPart(sentence) ?? phrasePart(sentence);
+        if (typeof priced === 'string') lastPart = priced;
+        continue;
+      }
       const named = matchPart(sentence);
       const folded = fold(sentence);
-      const bound = named ?? ((/refaccion|sustituir|reemplazar|precio estimado|incremento comercial|irrecuperable|reparable|viabilidad/.test(folded)) ? lastPart : null);
+      const bound = named ?? ((/refaccion|sustituir|reemplazar|precio estimado|incremento comercial|irrecuperable|irreparable|reparable|reparar|viabilidad/.test(folded)) ? lastPart : null);
       if (named) lastPart = named;
       if (!bound && !/refaccion|precio estimado|incremento comercial|costo real|costo de adquisicion/.test(folded)) continue;
       const targetName = bound ?? (lines.filter((line) => line.charge === 'replacement_part').length === 1
@@ -706,8 +717,14 @@ function enrichIntervention(text: string, lines: IntakeLine[]): { lines: IntakeL
       if (!targetName) continue;
       const decision = ensure(canonicalPart(targetName, lines));
       const viability = viabilityOf(folded);
-      if (viability && decision.viability && decision.viability !== viability) decision.viability = null;
-      else if (viability) decision.viability = viability;
+      if (!decision.viabilityConflict && viability) {
+        if (viability === 'conflict' || (decision.viability != null && decision.viability !== viability)) {
+          decision.viability = null;
+          decision.viabilityConflict = true;
+        } else {
+          decision.viability = viability;
+        }
+      }
       const severity = originalSeverityOf(sentence);
       if (severity && decision.originalSeverity && decision.originalSeverity !== severity) decision.originalSeverity = null;
       else if (severity) decision.originalSeverity = severity;
@@ -775,7 +792,8 @@ function enrichIntervention(text: string, lines: IntakeLine[]): { lines: IntakeL
       if (decision.markup) line.commercialMarkupIncluded = true;
     }
   }
-  return { lines, zones };
+  const conflicts = [...decisions.values()].filter((item) => item.viabilityConflict).map((item) => item.part);
+  return { lines, zones, conflicts };
 }
 
 function canonicalPart(part: string, lines: IntakeLine[]): string {
@@ -792,7 +810,7 @@ function isNarrative(line: string): boolean {
   if (readMoney(line)) return false;
   const folded = fold(line);
   if (!matchPart(line) && !/refaccion/.test(folded)) return false;
-  return /\b(?:tiene|requiere|requerida|importe|estimado|cliente|costo|compra|adquisicion|incremento|irrecuperable|viabilidad|original|sustituir|reemplazar)\b/.test(folded);
+  return /\b(?:tiene|requiere|requerida|importe|estimado|cliente|costo|compra|adquisicion|incremento|irrecuperable|irreparable|reparable|reparar|viabilidad|original|sustituir|reemplazar)\b/.test(folded);
 }
 
 function isPricedWork(line: string): boolean {
@@ -823,11 +841,35 @@ function replacementConditionOf(folded: string): boolean {
   return /sin dano|nueva y sin dano|nueva, sin dano/.test(supply);
 }
 
-function viabilityOf(folded: string): IntakeViability | null {
-  const without = folded.replace(/irrecuperable/g, ' ').replace(/no es reparable/g, ' ');
-  if (/irrecuperable|no es reparable/.test(folded)) return 'non_repairable';
-  if (/viabilidad incierta/.test(folded)) return 'uncertain';
-  if (/\breparable\b/.test(without)) return 'repairable';
+const VIABILITY_NEGATIVE = /irrecuperable|irreparable|no\s+es\s+reparable|no\s+reparable|no\s+se\s+puede\s+reparar|no\s+puede\s+repararse/;
+const VIABILITY_UNCERTAIN = /viabilidad\s+incierta/;
+const VIABILITY_POSITIVE = /(?<![a-z])reparable(?![a-z])/;
+
+function viabilityClause(folded: string): string {
+  const head = folded.split(/refaccion/)[0] ?? folded;
+  if (head === folded) return folded;
+  if (VIABILITY_NEGATIVE.test(head) || VIABILITY_UNCERTAIN.test(head) || VIABILITY_POSITIVE.test(head)) return head;
+  return '';
+}
+
+function viabilityOf(folded: string): IntakeViability | 'conflict' | null {
+  const clause = viabilityClause(folded);
+  if (!clause) return null;
+  const negative = VIABILITY_NEGATIVE.test(clause);
+  const uncertain = VIABILITY_UNCERTAIN.test(clause);
+  const stripped = clause
+    .replace(/irrecuperable/g, ' ')
+    .replace(/irreparable/g, ' ')
+    .replace(/no\s+es\s+reparable/g, ' ')
+    .replace(/no\s+reparable/g, ' ')
+    .replace(/no\s+se\s+puede\s+reparar/g, ' ')
+    .replace(/no\s+puede\s+repararse/g, ' ')
+    .replace(/viabilidad\s+incierta/g, ' ');
+  const positive = VIABILITY_POSITIVE.test(stripped);
+  if ([negative, uncertain, positive].filter(Boolean).length > 1) return 'conflict';
+  if (negative) return 'non_repairable';
+  if (uncertain) return 'uncertain';
+  if (positive) return 'repairable';
   return null;
 }
 
