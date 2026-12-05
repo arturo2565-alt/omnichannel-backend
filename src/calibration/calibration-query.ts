@@ -103,15 +103,13 @@ export async function readCalibrationSummary(archive: CalibrationArchive) {
   const commercial = await readCommercialIndex(archive);
   const repairs = await readRepairIndex(archive);
   const catalog = await readEvidenceCatalog(archive);
-  let archived = 0;
   let pending = 0;
   let photos = verifiedEvidenceCount(catalog);
   for (const id of newestWindow(visual.ids)) {
-    const record = await readCaseRecord(archive, id);
+    const record = await readCaseRecord(archive, id, 'card');
     if (!record) continue;
-    if (record.archiveStatus === 'archived_private') archived += 1;
     if (record.archiveStatus === 'pending_private_archive') pending += 1;
-    photos += record.photos.filter((photo) => photo.verified).length;
+    if (record.archiveStatus === 'archived_private') photos += record.photoCount;
   }
   const evidenceTruncated = visual.ids.length > CALIBRATION_QUERY_SCAN_LIMIT;
   return {
@@ -143,7 +141,7 @@ export async function listCalibrationCases(archive: CalibrationArchive, query: Q
   const visual = await readVisualIndex(archive);
   const records: Array<Omit<NonNullable<Awaited<ReturnType<typeof readCaseRecord>>>, 'recordedAt'>> = [];
   for (const id of visual.ids.slice(0, CALIBRATION_QUERY_SCAN_LIMIT)) {
-    const record = await readCaseRecord(archive, id);
+    const record = await readCaseRecord(archive, id, 'card');
     if (!record) continue;
     if (archiveFilter && record.archiveStatus !== archiveFilter) continue;
     if (!matchesQuery(page.q, [record.id, record.make, record.model, record.year])) continue;
@@ -263,7 +261,7 @@ export async function listCalibrationRepairWork(archive: CalibrationArchive, que
   const catalog = await readEvidenceCatalog(archive);
   const records: RepairWorkItem[] = [];
   for (const id of newestWindow(visual.ids)) {
-    const record = await readCaseRecord(archive, id);
+    const record = await readCaseRecord(archive, id, 'card');
     if (!record) continue;
     const evidence = caseEvidence(record.archiveStatus);
     if (evidenceFilter && evidence !== evidenceFilter) continue;
@@ -592,7 +590,7 @@ async function readOpportunityIndex(archive: CalibrationArchive, path: string, p
   };
 }
 
-async function readCaseRecord(archive: CalibrationArchive, caseId: string) {
+async function readCaseRecord(archive: CalibrationArchive, caseId: string, depth: 'card' | 'detail' = 'detail') {
   const parsed = objectOf(await readJson(archive, `data/cases/${caseId}.json`));
   if (!parsed || parsed.case_id !== caseId) return null;
   const vehicle = objectOf(parsed.vehicle) ?? {};
@@ -609,10 +607,15 @@ async function readCaseRecord(archive: CalibrationArchive, caseId: string) {
       return text ? [text] : [];
     })
     : [];
-  const photos = await Promise.all(refs.map((id) => readPhotoSummary(archive, caseId, id)));
+  const photos = depth === 'detail'
+    ? await Promise.all(refs.map((id) => readPhotoSummary(archive, caseId, id, refs)))
+    : [];
   const droppedObservation = Array.isArray(parsed.visual_observations)
     && observations.length !== parsed.visual_observations.length;
-  const integrity = visualIntegrity(archiveStatus, refs, photos, droppedObservation || lines.length !== (Array.isArray(parsed.line_items) ? parsed.line_items.length : 0));
+  const dropped = droppedObservation || lines.length !== (Array.isArray(parsed.line_items) ? parsed.line_items.length : 0);
+  const integrity = depth === 'detail'
+    ? visualIntegrity(archiveStatus, refs, photos, dropped)
+    : cardIntegrity(archiveStatus, refs, dropped);
   return {
     id: caseId,
     make: identityText(vehicle.make, vehicle.make_evidence),
@@ -640,8 +643,13 @@ async function readCaseRecord(archive: CalibrationArchive, caseId: string) {
   };
 }
 
-async function readPhotoSummary(archive: CalibrationArchive, caseId: string, photoId: string) {
-  const manifest = await readPhotoManifest(archive, caseId, photoId);
+async function readPhotoSummary(
+  archive: CalibrationArchive,
+  caseId: string,
+  photoId: string,
+  refs: string[],
+) {
+  const manifest = await readPhotoManifest(archive, caseId, photoId, refs);
   if (!manifest) return { id: photoId, status: 'missing' as const, bytes: null, verified: false };
   return {
     id: photoId,
@@ -651,16 +659,20 @@ async function readPhotoSummary(archive: CalibrationArchive, caseId: string, pho
   };
 }
 
-async function readPhotoManifest(archive: CalibrationArchive, caseId: string, photoId: string): Promise<{
+async function readPhotoManifest(
+  archive: CalibrationArchive,
+  caseId: string,
+  photoId: string,
+  knownRefs?: string[],
+): Promise<{
   mime: 'image/jpeg' | 'image/png' | 'image/webp';
   bytes: number | null;
   locator: PhotoLocator | null;
 } | null> {
   const path = calibrationPhotoManifestPath(caseId, photoId);
   if (!path) return null;
-  const ownerCase = objectOf(await readJson(archive, `data/cases/${caseId}.json`));
-  const refs = Array.isArray(ownerCase?.photo_refs) ? ownerCase.photo_refs : [];
-  if (!ownerCase || ownerCase.case_id !== caseId || !refs.includes(photoId)) return null;
+  const refs = knownRefs ?? await photoRefsOf(archive, caseId);
+  if (!refs?.includes(photoId)) return null;
   const parsed = objectOf(await readJson(archive, path));
   if (!parsed || parsed.photo_id !== photoId || parsed.case_id !== caseId) return null;
   const mime = parsed.mime_type === 'image/jpeg' || parsed.mime_type === 'image/png' || parsed.mime_type === 'image/webp'
@@ -865,6 +877,23 @@ function classifyEvidenceQuality(input: {
     return 'archived_intact';
   }
   return 'unknown_correspondence';
+}
+
+async function photoRefsOf(archive: CalibrationArchive, caseId: string): Promise<string[] | null> {
+  const ownerCase = objectOf(await readJson(archive, `data/cases/${caseId}.json`));
+  if (!ownerCase || ownerCase.case_id !== caseId || !Array.isArray(ownerCase.photo_refs)) return null;
+  return ownerCase.photo_refs.filter((id): id is string => typeof id === 'string' && PHOTO_ID.test(id));
+}
+
+function cardIntegrity(
+  status: string,
+  refs: string[],
+  dropped: boolean,
+): 'complete' | 'incomplete' {
+  if (dropped) return 'incomplete';
+  if (status === 'not_provided') return refs.length === 0 ? 'complete' : 'incomplete';
+  if (status !== 'archived_private' || refs.length === 0) return 'incomplete';
+  return 'complete';
 }
 
 function visualIntegrity(

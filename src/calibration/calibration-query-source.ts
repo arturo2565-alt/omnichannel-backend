@@ -14,6 +14,28 @@ import {
  */
 
 const REPOSITORY = 'arturo2565-alt/pegazuz-calibration-data';
+const READ_LANES = 4;
+let activeReads = 0;
+const readWaiters: Array<() => void> = [];
+
+function acquireReadLane(): Promise<void> {
+  if (activeReads < READ_LANES) {
+    activeReads += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    readWaiters.push(() => {
+      activeReads += 1;
+      resolve();
+    });
+  });
+}
+
+function releaseReadLane(): void {
+  activeReads -= 1;
+  const next = readWaiters.shift();
+  if (next) next();
+}
 
 export class CalibrationQueryGithub implements Pick<CalibrationArchive, 'read'> {
   constructor(
@@ -23,7 +45,26 @@ export class CalibrationQueryGithub implements Pick<CalibrationArchive, 'read'> 
 
   async read(path: string): Promise<string | null> {
     if (!calibrationPathAllowed(path)) throw new Error('Calibration path is not readable');
-    const response = await this.transport(
+    await acquireReadLane();
+    try {
+      return await this.load(path);
+    } finally {
+      releaseReadLane();
+    }
+  }
+
+  private async load(path: string): Promise<string | null> {
+    let response = await this.request(path);
+    if (response.status === 429 || response.status === 503) response = await this.request(path);
+    if (response.status === 404) return null;
+    if (!response.ok) throw new Error('Calibration archive could not be read');
+    const payload = await response.json() as { content?: unknown };
+    if (typeof payload.content !== 'string') throw new Error('Calibration archive could not be read');
+    return Buffer.from(payload.content.replace(/\s/g, ''), 'base64').toString('utf8');
+  }
+
+  private async request(path: string): Promise<Response> {
+    return this.transport(
       `https://api.github.com/repos/${REPOSITORY}/contents/${path}?ref=main`,
       {
         method: 'GET',
@@ -34,11 +75,6 @@ export class CalibrationQueryGithub implements Pick<CalibrationArchive, 'read'> 
         },
       },
     );
-    if (response.status === 404) return null;
-    if (!response.ok) throw new Error('Calibration archive could not be read');
-    const payload = await response.json() as { content?: unknown };
-    if (typeof payload.content !== 'string') throw new Error('Calibration archive could not be read');
-    return Buffer.from(payload.content.replace(/\s/g, ''), 'base64').toString('utf8');
   }
 }
 

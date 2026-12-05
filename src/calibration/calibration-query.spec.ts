@@ -224,6 +224,7 @@ describe('consulta de calibración', () => {
     });
     expect(JSON.stringify(summary)).not.toContain('fuente-a');
     expect(store.calls.some((call) => call.startsWith('PHOTO'))).toBe(false);
+    expect(store.calls.some((call) => call.includes('data/photos/'))).toBe(false);
   });
 
   it('lista, filtra y pagina expedientes, y conserva un caso sin fotografías', async () => {
@@ -601,6 +602,51 @@ describe('consulta de calibración', () => {
     await expect(readCalibrationCached('data/cases/AF-000032.json', load, () => now)).resolves.toContain('ok');
     expect(calls).toBe(3);
     clearCalibrationReadCache();
+  });
+
+  it('un 403 no se reintenta ni se memoriza, y 429 o 503 se consultan una vez más', async () => {
+    clearCalibrationReadCache();
+    const statuses = [403, 200, 429, 200, 503, 503];
+    const calls: number[] = [];
+    const github = new CalibrationQueryGithub(async () => 'ghs_reader', async () => {
+      const status = statuses[calls.length] ?? 500;
+      calls.push(status);
+      const body = status === 200
+        ? { content: Buffer.from('{"ok":true}').toString('base64') }
+        : { message: 'rejected' };
+      return new Response(JSON.stringify(body), { status });
+    });
+    await expect(github.read('data/index.json')).rejects.toThrow('could not be read');
+    expect(calls).toEqual([403]);
+    await expect(github.read('data/index.json')).resolves.toContain('ok');
+    expect(calls).toEqual([403, 200]);
+    await expect(github.read('data/repairs/index.json')).resolves.toContain('ok');
+    expect(calls).toEqual([403, 200, 429, 200]);
+    await expect(github.read('data/commercial/index.json')).rejects.toThrow('could not be read');
+    expect(calls).toEqual([403, 200, 429, 200, 503, 503]);
+  });
+
+  it('limita a cuatro lecturas remotas simultáneas', async () => {
+    let active = 0;
+    let peak = 0;
+    const release: Array<() => void> = [];
+    const github = new CalibrationQueryGithub(async () => 'ghs_reader', async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise<void>((resolve) => release.push(resolve));
+      active -= 1;
+      return new Response(JSON.stringify({ content: Buffer.from('{}').toString('base64') }), { status: 200 });
+    });
+    const pending = ['data/index.json', 'data/repairs/index.json', 'data/commercial/index.json', 'data/evidence/index.json', 'data/annotations/severity/index.json', 'data/annotations/color/index.json']
+      .map((path) => github.read(path));
+    for (let turn = 0; turn < 8; turn += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(peak).toBeLessThanOrEqual(4);
+      if (release.length === 0 && active === 0 && peak === 4) break;
+      release.splice(0).forEach((done) => done());
+    }
+    await Promise.all(pending);
+    expect(peak).toBe(4);
   });
 
   it('no devuelve la URL firmada de Cloudinary', async () => {
