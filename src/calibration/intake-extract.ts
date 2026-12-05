@@ -64,13 +64,14 @@ const PARTS = [
   'rin',
   'rueda',
 ].sort((left, right) => right.length - left.length);
+const CATALOG = new Set(PARTS);
 
 const TREATMENTS: Array<{ pattern: RegExp; treatment: IntakeTreatment }> = [
-  { pattern: /reemplazo y pintura|cambio y pintura/, treatment: 'replace_paint' },
+  { pattern: /sustitucion y pintura|reemplazo y pintura|cambio y pintura/, treatment: 'replace_paint' },
   { pattern: /reparacion y pintura/, treatment: 'repair_paint' },
   { pattern: /restauracion y pintura/, treatment: 'paint' },
   { pattern: /montaje y pintura/, treatment: 'mount_and_paint' },
-  { pattern: /reemplazo|cambio de pieza/, treatment: 'replace' },
+  { pattern: /sustitucion|reemplazo|cambio de pieza/, treatment: 'replace' },
   { pattern: /pintura/, treatment: 'paint' },
   { pattern: /reparacion|hojalateria/, treatment: 'repair_paint' },
 ];
@@ -124,6 +125,8 @@ export type IntakeLine = {
   severity: IntakeSeverity | null;
   severitySource: 'human_declaration' | 'visual_inference' | null;
   priceMxn: number;
+  /** canonical: la frase coincide con el catálogo. pending: se conserva el nombre declarado. */
+  partNormalization: 'canonical' | 'pending';
 };
 
 export type IntakeDraft = {
@@ -183,6 +186,10 @@ export function extractHumanIntake(text: string, photoCount: number, photoMark: 
   if (colors.conflict) gaps.push('color_contradictorio');
   const lines = readLines(body, gaps, notes);
   const declaredTotal = readTotal(body);
+  if (declaredTotal.cents) {
+    gaps.push('precio_no_entero');
+    notes.push('El total tiene centavos. El contrato solo admite pesos enteros.');
+  }
   if (declaredTotal.conflict) {
     gaps.push('total_distinto');
     notes.push('Hay dos totales declarados distintos. Corrige el total antes de registrar.');
@@ -191,8 +198,11 @@ export function extractHumanIntake(text: string, photoCount: number, photoMark: 
   const service = readService(body, colors.colors.requested);
   const channel = chooseChannel(body, lines.length, photoCount, service);
   if (channel === 'ambiguous') gaps.push('canal_ambiguo');
-  const totalMxn = declaredTotal.conflict ? null : resolveTotal(lines, declaredTotal.value, service != null, gaps, notes);
-  if (lines.length === 0 && service == null) gaps.push('extraccion_insuficiente');
+  const totalMxn = declaredTotal.conflict || declaredTotal.cents
+    ? null
+    : resolveTotal(lines, declaredTotal.value, service != null, gaps, notes);
+  const explained = gaps.some((gap) => gap === 'precio_no_entero' || gap === 'pieza_ambigua' || gap === 'tratamiento_incompatible' || gap === 'sin_precio' || gap === 'sin_tratamiento');
+  if (lines.length === 0 && service == null && !explained) gaps.push('extraccion_insuficiente');
   const draft: IntakeDraft = {
     origin: HUMAN_INTAKE_ORIGIN,
     channel: channel === 'ambiguous' ? (photoCount > 0 ? 'af' : 'rq') : channel,
@@ -259,6 +269,7 @@ export function applyIntakeCorrections(draft: IntakeDraft, corrections: IntakeCo
         severity: level,
         severitySource: level ? (keptVisual ? 'visual_inference' as const : 'human_declaration' as const) : null,
         priceMxn: line.priceMxn as number,
+        partNormalization: isCatalogPart(part) ? 'canonical' as const : 'pending' as const,
       }];
     });
   }
@@ -331,6 +342,78 @@ export function readIntakeCorrections(value: unknown): IntakeCorrections {
     corrections.conditions = record.conditions;
   }
   return corrections;
+}
+
+const GROUNDED_LINE_KEYS = new Set(['part', 'treatment', 'priceMxn', 'severity']);
+const TREATMENT_EVIDENCE: Record<IntakeTreatment, RegExp> = {
+  repair_paint: /reparacion y pintura|reparacion|hojalateria/,
+  paint: /restauracion y pintura|montaje y pintura|pintura/,
+  replace_paint: /(?:reemplazo|cambio|sustitucion) y pintura/,
+  replace: /reemplazo|cambio de pieza|sustitucion/,
+  mount_and_paint: /montaje y pintura/,
+};
+
+/**
+ * Una propuesta de modelo solo entra si cada pieza, tratamiento e importe
+ * aparece en el texto. No autoriza validaciones ni completa un total inventado.
+ */
+export function readGroundedExtraction(value: unknown, source: string): IntakeLine[] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+  const record = value as Record<string, unknown>;
+  if (forbiddenKey(record) || !Array.isArray(record.lines) || record.lines.length > 30) return [];
+  const folded = fold(source);
+  const lines: IntakeLine[] = [];
+  for (const item of record.lines) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
+    const line = item as Record<string, unknown>;
+    if (forbiddenKey(line) || Object.keys(line).some((key) => !GROUNDED_LINE_KEYS.has(key))) return [];
+    if (typeof line.part !== 'string' || !INTAKE_TREATMENTS.includes(line.treatment as IntakeTreatment)) return [];
+    if (typeof line.priceMxn !== 'number' || !Number.isInteger(line.priceMxn) || line.priceMxn < 1) return [];
+    const part = line.part.trim();
+    if (!part || !folded.includes(fold(part)) || cutPart(part) === 'ambiguous') return [];
+    if (!TREATMENT_EVIDENCE[line.treatment as IntakeTreatment].test(folded)) return [];
+    if (!amountAppears(source, line.priceMxn)) return [];
+    const severity = line.severity == null ? null : line.severity;
+    const spoken = typeof severity === 'string' ? severity.replace(/_/g, ' ') : '';
+    if (severity != null && (!INTAKE_SEVERITIES.includes(severity as IntakeSeverity) || !folded.replace(/-/g, ' ').includes(spoken))) {
+      return [];
+    }
+    lines.push({
+      part,
+      treatment: line.treatment as IntakeTreatment,
+      scope: null,
+      severity: severity as IntakeSeverity | null,
+      severitySource: severity ? 'human_declaration' : null,
+      priceMxn: line.priceMxn,
+      partNormalization: isCatalogPart(part) ? 'canonical' : 'pending',
+    });
+  }
+  return lines;
+}
+
+export function applyGroundedExtraction(draft: IntakeDraft, proposal: IntakeLine[]): IntakeDraft {
+  if (proposal.length === 0 || draft.lines.length > 0 || !draft.gaps.includes('extraccion_insuficiente')) return draft;
+  if (draft.gaps.some((gap) => gap === 'pieza_ambigua' || gap === 'tratamiento_incompatible' || gap === 'precio_no_entero' || gap === 'dato_personal')) {
+    return draft;
+  }
+  const lines = proposal;
+  const gaps = draft.gaps.filter((gap) => gap !== 'extraccion_insuficiente');
+  const sum = lines.reduce((total, line) => total + line.priceMxn, 0);
+  if (lines.length > 1 && draft.totalMxn == null) gaps.push('total_no_declarado');
+  return {
+    ...draft,
+    lines,
+    gaps,
+    notes: [...draft.notes],
+    totalMxn: draft.totalMxn ?? (lines.length === 1 ? lines[0].priceMxn : sum),
+  };
+}
+
+function amountAppears(source: string, amount: number): boolean {
+  const plain = String(amount);
+  const grouped = amount.toLocaleString('en-US');
+  const pattern = new RegExp(`(?:\\$\\s*${grouped}|\\$\\s*${plain}|\\b${plain}\\s*mxn\\b)(?:\\.00)?`, 'i');
+  return pattern.test(source);
 }
 
 /** Una salida de modelo solo puede proponer un año. No autoriza precio ni severidad. */
@@ -521,6 +604,7 @@ function readLines(text: string, gaps: string[], notes: string[]): IntakeLine[] 
     severity: IntakeSeverity | null;
     severitySource: 'human_declaration' | 'visual_inference' | null;
     priceMxn: number | null;
+    cents: boolean;
     raw: string;
   };
   const blocks: Block[] = [];
@@ -537,10 +621,26 @@ function readLines(text: string, gaps: string[], notes: string[]): IntakeLine[] 
       close();
       continue;
     }
-    const part = matchPart(line);
+    const phrased = phrasePart(line);
+    if (phrased === 'ambiguous') {
+      close();
+      gaps.push('pieza_ambigua');
+      notes.push(`No se pudo interpretar la pieza en: ${clip(line)}`);
+      continue;
+    }
+    const part = phrased ?? matchPart(line);
     if (part) {
       close();
-      current = { part, treatment: treatmentOf(line), severity: null, severitySource: null, priceMxn: priceOf(line), raw: line };
+      const price = readMoney(line);
+      current = {
+        part,
+        treatment: treatmentOf(line),
+        severity: null,
+        severitySource: null,
+        priceMxn: price?.kind === 'amount' ? price.amount : null,
+        cents: price?.kind === 'cents',
+        raw: line,
+      };
       const severity = severityOf(line);
       if (severity) {
         current.severity = severity.level;
@@ -548,24 +648,33 @@ function readLines(text: string, gaps: string[], notes: string[]): IntakeLine[] 
       }
       continue;
     }
-    if (/\d{1,2}:\d{2}/.test(line) && priceOf(line) == null && naturalVehicle(line) == null) continue;
+    if (unknownWork(line)) {
+      close();
+      gaps.push('tratamiento_incompatible');
+      notes.push(`El tratamiento de ${unknownWork(line)} no corresponde a reparación, pintura, reemplazo ni montaje. Corrígelo antes de registrar.`);
+      continue;
+    }
+    if (/\d{1,2}:\d{2}/.test(line) && readMoney(line) == null && naturalVehicle(line) == null) continue;
     if (!current) continue;
     current.raw = `${current.raw}\n${line}`;
     const treatment = treatmentOf(line);
     const severity = severityOf(line);
-    const price = priceOf(line);
+    const price = readMoney(line);
     if (treatment && !current.treatment) current.treatment = treatment;
     if (severity && !current.severity) {
       current.severity = severity.level;
       current.severitySource = severity.source;
     }
-    if (price != null && current.priceMxn == null) current.priceMxn = price;
-    if (price != null && /\./.test(line) && !/^total\b/i.test(line)) gaps.push('precio_no_entero');
+    if (price?.kind === 'cents') current.cents = true;
+    if (price?.kind === 'amount' && current.priceMxn == null) current.priceMxn = price.amount;
   }
   close();
   const complete: IntakeLine[] = [];
   for (const block of blocks) {
-    if (block.priceMxn == null) gaps.push('sin_precio');
+    if (block.cents) {
+      gaps.push('precio_no_entero');
+      notes.push(`El importe de ${block.part} tiene centavos. El contrato solo admite pesos enteros.`);
+    } else if (block.priceMxn == null) gaps.push('sin_precio');
     if (block.treatment == null) {
       if (unmappedTreatment(block.raw)) {
         gaps.push('tratamiento_incompatible');
@@ -582,20 +691,22 @@ function readLines(text: string, gaps: string[], notes: string[]): IntakeLine[] 
         severity: block.severity,
         severitySource: block.severitySource,
         priceMxn: block.priceMxn,
+        partNormalization: isCatalogPart(block.part) ? 'canonical' : 'pending',
       });
     }
   }
   return complete;
 }
 
-function readTotal(text: string): { value: number | null; conflict: boolean } {
-  const matches = [...text.matchAll(/(?:^|\n)\s*total(?:\s+(?:estimado|cotizado|mxn))?(?:\s+mxn)?\s*:?\s*\$?\s*(\d{1,3}(?:,\d{3})+|\d{3,6})(?:\s*mxn)?/gi)];
+function readTotal(text: string): { value: number | null; conflict: boolean; cents: boolean } {
+  const matches = [...text.matchAll(/(?:^|\n)\s*total(?:\s+(?:estimado|cotizado|mxn))?(?:\s+mxn)?\s*:?\s*\$?\s*(\d{1,3}(?:,\d{3})+|\d{3,6})(?:\.(\d{2}))?(?:\s*mxn)?/gi)];
+  if (matches.some((match) => match[2] != null && match[2] !== '00')) return { value: null, conflict: false, cents: true };
   const values = matches
     .map((match) => Number(match[1].replace(/,/g, '')))
     .filter((value) => Number.isInteger(value) && value > 0);
-  if (values.length === 0) return { value: null, conflict: false };
-  if (values.some((value) => value !== values[0])) return { value: null, conflict: true };
-  return { value: values[0], conflict: false };
+  if (values.length === 0) return { value: null, conflict: false, cents: false };
+  if (values.some((value) => value !== values[0])) return { value: null, conflict: true, cents: false };
+  return { value: values[0], conflict: false, cents: false };
 }
 
 function resolveTotal(
@@ -690,11 +801,63 @@ function severityOf(line: string): { level: IntakeSeverity; source: 'human_decla
   return { level, source: /se observa/.test(folded) ? 'visual_inference' : 'human_declaration' };
 }
 
-function priceOf(line: string): number | null {
-  if (/\d\.\d/.test(line)) return null;
-  const match = /\$\s*(\d{1,3}(?:,\d{3})+|\d+)|\b(\d{3,6})\s*mxn\b/i.exec(line);
+function readMoney(line: string): { kind: 'amount'; amount: number } | { kind: 'cents' } | null {
+  const match = /(?:\$\s*(\d{1,3}(?:,\d{3})+|\d{1,6})(?:\.(\d{2})(?!\d)|(?!\.)))|(?:\b(\d{1,3}(?:,\d{3})+|\d{3,6})(?:\.(\d{2})(?!\d)|(?!\.))\s*mxn\b)/i.exec(line);
   if (!match) return null;
-  return Number((match[1] ?? match[2]).replace(/,/g, ''));
+  const cents = match[2] ?? match[4];
+  if (cents != null && cents !== '00') return { kind: 'cents' };
+  const amount = Number((match[1] ?? match[3]).replace(/,/g, ''));
+  if (!Number.isInteger(amount) || amount < 1 || amount > 999999) return null;
+  return { kind: 'amount', amount };
+}
+
+const PART_STOP = /\s*(?:,\s*)?(?:incluyendo|incluye\b|da[nñ]o\b|medio(?:[\s-]+(?:leve|fuerte))?|leve|fuerte)\b|:\s*\$|\$|\bmxn\b/i;
+const LED_PART = /(?:reparaci[oó]n y pintura|restauraci[oó]n y pintura|montaje y pintura|(?:sustituci[oó]n|reemplazo|cambio)(?: y pintura)?|pintura|reparaci[oó]n|hojalater[ií]a)\s+de\s+(.+)/i;
+const LEADING_PART = /^(.+?)\s+(?:reparaci[oó]n y pintura|restauraci[oó]n y pintura|montaje y pintura|(?:sustituci[oó]n|reemplazo|cambio)(?: y pintura)?|pintura|reparaci[oó]n|hojalater[ií]a)\b/i;
+const PART_LATERALITY = new Set(['derecho', 'derecha', 'izquierdo', 'izquierda', 'delantero', 'delantera', 'trasero', 'trasera', 'ambos', 'ambas', 'lateral', 'superior', 'inferior', 'central']);
+const PART_VAGUE = new Set(['varias', 'varios', 'pieza', 'piezas', 'algo', 'otros', 'otras', 'lo', 'que', 'se', 'vea', 'observe', 'observen', 'segun', 'danos', 'dano']);
+const PART_STOPWORD = new Set(['de', 'del', 'la', 'el', 'los', 'las', 'y', 'o', 'en', 'con', 'para', 'un', 'una']);
+
+function phrasePart(line: string): string | 'ambiguous' | null {
+  const led = LED_PART.exec(line);
+  if (led) return cutPart(led[1]);
+  if (/^\s*(?:reparaci|restauraci|pintura|montaje|sustituci|reemplazo|cambio|hojalater)/i.test(line)) return null;
+  if (readMoney(line) == null) return null;
+  const leading = LEADING_PART.exec(line);
+  return leading ? cutPart(leading[1]) : null;
+}
+
+function cutPart(raw: string): string | 'ambiguous' | null {
+  const piece = raw.split(PART_STOP)[0] ?? '';
+  const trimmed = piece.replace(/^[\s,.:;-]+|[\s,.:;-]+$/g, '').replace(/\s+/g, ' ').trim();
+  if (!trimmed || trimmed.length > 80 || /\d/.test(trimmed)) return null;
+  const folded = fold(trimmed);
+  const tokens = folded.split(' ').filter(Boolean);
+  if (tokens.length === 0 || tokens.length > 8) return null;
+  if (tokens.some((token) => PART_VAGUE.has(token))) return 'ambiguous';
+  if (/\s(?:o|y)\s/.test(folded) && !isCatalogPart(trimmed)) return 'ambiguous';
+  const content = tokens.filter((token) => !PART_STOPWORD.has(token) && !PART_LATERALITY.has(token));
+  if (content.length === 0 || content.every((token) => VEHICLE_COLORS.has(token))) return null;
+  if (content.some((token) => token.length < 3)) return null;
+  return trimmed;
+}
+
+function unknownWork(line: string): string | null {
+  if (treatmentOf(line) || matchPart(line) || phrasePart(line)) return null;
+  if (readMoney(line)?.kind !== 'amount') return null;
+  const match = /^([\p{L}]{4,24})\s+de\s+(.+)/u.exec(line.trim());
+  if (!match) return null;
+  const part = cutPart(match[2]);
+  return typeof part === 'string' ? part : null;
+}
+
+function clip(line: string): string {
+  const text = line.trim().replace(/\s+/g, ' ');
+  return text.length > 140 ? `${text.slice(0, 137)}...` : text;
+}
+
+export function isCatalogPart(part: string): boolean {
+  return CATALOG.has(fold(part));
 }
 
 function readVehicleCorrection(value: unknown): IntakeCorrections['vehicle'] {

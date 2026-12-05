@@ -10,7 +10,7 @@ import {
 } from './calibration-diagnose';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { minimalDecodablePng } from './calibration-image-archive.service';
-import { extractHumanIntake, readModelSuggestion } from './intake-extract';
+import { extractHumanIntake, readGroundedExtraction, readModelSuggestion } from './intake-extract';
 import { isAgentIntake, storedIntakeOrigin } from './intake-origin';
 import { prepareHumanIntake, registerHumanIntake } from './intake-session';
 import { IntakeController, parseBody } from './intake.module';
@@ -776,6 +776,177 @@ describe('CAL-036 cotización de WhatsApp', () => {
     expect(schedule.lines).toEqual([expect.objectContaining({ part: 'Fascia delantera', priceMxn: 1000 })]);
     expect(schedule.totalMxn).toBe(1000);
     expect(schedule.gaps).toEqual([]);
+  });
+});
+
+const MG5 = [
+  'MG 5 2024 negro',
+  'Reparación y pintura de estribo derecho daño medio: $2,900.00',
+  'Garantía de un año por escrito.',
+].join('\n');
+
+describe('CAL-038 piezas fuera de catálogo', () => {
+  it('prepara el MG 5 con el estribo declarado, el importe entero y dos fotografías', async () => {
+    const draft = extractHumanIntake(MG5, 2, 'fotos-mg5');
+    expect(draft.vehicle).toEqual({ make: 'MG', model: '5', year: 2024, variant: null });
+    expect(draft.colors).toMatchObject({ exterior: 'negro', exteriorSource: 'human_declaration' });
+    expect(draft.lines).toEqual([expect.objectContaining({
+      part: 'estribo derecho',
+      treatment: 'repair_paint',
+      severity: 'medio',
+      severitySource: 'human_declaration',
+      priceMxn: 2900,
+      partNormalization: 'pending',
+    })]);
+    expect(draft.totalMxn).toBe(2900);
+    expect(draft.gaps).toEqual([]);
+    expect(draft.channel).toBe('af');
+    expect(draft.conditions.join('\n')).toMatch(/Garantía de un año/);
+    expect(draft.lines[0].part).not.toMatch(/daño|medio/);
+
+    const env = stagingEnv({ CALIBRATION_INTAKE_MODEL: 'on' });
+    const calls = { model: 0 };
+    const photos = photosOf([minimalDecodablePng([12, 12, 12]), minimalDecodablePng([30, 30, 30])]);
+    const prepared = await prepareHumanIntake(env, owner, { text: MG5, photos }, {
+      model: async () => {
+        calls.model += 1;
+        return { lines: [{ part: 'pieza inventada', treatment: 'paint', priceMxn: 1 }] };
+      },
+    });
+    expect(calls.model).toBe(0);
+    expect(prepared.disposition).toBe('listo_para_revisar');
+    expect(prepared.externalCalls).toEqual({ github: 0, cloudinary: 0, model: 0 });
+    expect(prepared.photoCount).toBe(2);
+    const route = routed();
+    const saved = await registerHumanIntake(env, owner, {
+      text: MG5,
+      photos,
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T18:00:00.000Z' });
+    expect(saved.disposition).toBe('registrado');
+    expect(saved.recordId).not.toBe('AF-000024');
+    const stored = JSON.parse(route.github.files.get(`data/cases/${saved.recordId}.json`)?.text ?? '{}');
+    expect(stored.line_items).toEqual([expect.objectContaining({ part: 'estribo derecho', price_mxn: 2900, treatment: 'repair_paint' })]);
+    expect(stored.visual_observations).toEqual([
+      'La cotización declara la pieza estribo derecho. No hay equivalencia canónica; la normalización queda pendiente.',
+    ]);
+    expect(JSON.stringify(stored)).not.toContain('rocker');
+    const again = await registerHumanIntake(env, owner, {
+      text: MG5,
+      photos,
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T18:00:00.000Z' });
+    expect(again.disposition).toBe('ya_existe');
+    expect(again.recordId).toBe(saved.recordId);
+  });
+
+  it('conserva piezas libres, precios .00 y distingue lo ambiguo', () => {
+    const mixed = extractHumanIntake([
+      'Mazda 3 2015 rojo',
+      'Reparación y pintura de fascia delantera daño leve: $3,800',
+      'Pintura de marco de puerta izquierda daño leve: $1,800.00',
+      'Sustitución de soporte de fascia: $900',
+      'Montaje y pintura de moldura lateral delantera daño fuerte: 1500 MXN',
+      'Restauración y pintura de costado de batea daño medio-fuerte: $2,200',
+      'Restauración y pintura de ambos rines traseros daño medio-leve: $3,900',
+      'Total: $14,100.00',
+    ].join('\n'), 1, 'mixto');
+    expect(mixed.lines.map((line) => [line.part, line.treatment, line.severity, line.priceMxn, line.partNormalization])).toEqual([
+      ['fascia delantera', 'repair_paint', 'leve', 3800, 'canonical'],
+      ['marco de puerta izquierda', 'paint', 'leve', 1800, 'pending'],
+      ['soporte de fascia', 'replace', null, 900, 'pending'],
+      ['moldura lateral delantera', 'mount_and_paint', 'fuerte', 1500, 'pending'],
+      ['costado de batea', 'paint', 'medio_fuerte', 2200, 'pending'],
+      ['ambos rines traseros', 'paint', 'medio_leve', 3900, 'canonical'],
+    ]);
+    expect(mixed.lines.find((line) => line.part === 'ambos rines traseros')?.scope).toBe('Restauración y pintura');
+    expect(mixed.totalMxn).toBe(14100);
+    expect(mixed.gaps).toEqual([]);
+    expect(mixed.colors.exterior).toBe('rojo');
+
+    const plain = extractHumanIntake('Estribo derecho, reparación y pintura, daño medio: $2900.00\n', 0, 'plano');
+    expect(plain.lines[0]).toMatchObject({ part: 'Estribo derecho', priceMxn: 2900, partNormalization: 'pending' });
+    expect(plain.totalMxn).toBe(2900);
+    expect(plain.gaps).toEqual([]);
+
+    const cents = extractHumanIntake('Reparación y pintura de estribo derecho: $2,900.50\n', 0, 'centavos');
+    expect(cents.lines).toEqual([]);
+    expect(cents.gaps).toContain('precio_no_entero');
+    expect(cents.totalMxn).toBeNull();
+    expect(cents.notes.join('\n')).toMatch(/centavos/);
+
+    const unknown = extractHumanIntake('Barnizado de estribo derecho: $2,900\n', 0, 'barniz');
+    expect(unknown.lines).toEqual([]);
+    expect(unknown.gaps).toContain('tratamiento_incompatible');
+    expect(unknown.notes.join('\n')).toMatch(/estribo derecho/);
+
+    const joined = extractHumanIntake('Reparación y pintura de estribo y fascia: $2,900\n', 0, 'y');
+    expect(joined.lines).toEqual([]);
+    expect(joined.gaps).toContain('pieza_ambigua');
+
+    const ambiguous = extractHumanIntake('Reparación y pintura de estribo o salpicadera: $2,900\n', 0, 'o');
+    expect(ambiguous.lines).toEqual([]);
+    expect(ambiguous.gaps).toContain('pieza_ambigua');
+    expect(ambiguous.notes.join('\n')).toMatch(/estribo o salpicadera/);
+
+    const scope = extractHumanIntake('Reparación y pintura de estribo derecho, incluyendo retiro de pintura deteriorada, daño medio: $2,900\nTotal: $2,900\n', 0, 'incluye');
+    expect(scope.lines).toEqual([expect.objectContaining({ part: 'estribo derecho', priceMxn: 2900 })]);
+    expect(scope.lines.map((line) => line.part).join('\n')).not.toMatch(/retiro|deteriorada/);
+
+    const wrong = extractHumanIntake('Reparación y pintura de estribo derecho daño medio: $2,900\nTotal: $3,000\n', 0, 'distinto');
+    expect(wrong.lines).toHaveLength(1);
+    expect(wrong.totalMxn).toBe(3000);
+    expect(wrong.gaps).toContain('total_distinto');
+
+    const noise = extractHumanIntake('El vehículo necesita atención\n$5000\nGarantía de un año.\n', 0, 'ruido');
+    expect(noise.lines).toEqual([]);
+    expect(noise.gaps).toContain('extraccion_insuficiente');
+  });
+
+  it('solo acepta una propuesta de modelo cuando el texto la sostiene', async () => {
+    const source = 'Pieza: estribo derecho\nReparación y pintura\n$2,900';
+    expect(readGroundedExtraction({
+      lines: [{ part: 'cofre inventado', treatment: 'paint', priceMxn: 2900 }],
+    }, source)).toEqual([]);
+    expect(readGroundedExtraction({
+      validated: true,
+      lines: [{ part: 'estribo derecho', treatment: 'repair_paint', priceMxn: 2900 }],
+    }, source)).toEqual([]);
+    const grounded = readGroundedExtraction({
+      lines: [{ part: 'estribo derecho', treatment: 'repair_paint', priceMxn: 2900, severity: 'medio' }],
+    }, source);
+    expect(grounded).toEqual([]);
+    const accepted = readGroundedExtraction({
+      lines: [{ part: 'estribo derecho', treatment: 'repair_paint', priceMxn: 2900 }],
+    }, source);
+    expect(accepted).toEqual([expect.objectContaining({
+      part: 'estribo derecho',
+      treatment: 'repair_paint',
+      priceMxn: 2900,
+      partNormalization: 'pending',
+    })]);
+
+    const env = stagingEnv({ CALIBRATION_INTAKE_MODEL: 'on' });
+    let calls = 0;
+    const prepared = await prepareHumanIntake(env, owner, { text: source }, {
+      model: async () => {
+        calls += 1;
+        return { lines: [{ part: 'estribo derecho', treatment: 'repair_paint', priceMxn: 2900 }] };
+      },
+    });
+    expect(calls).toBe(1);
+    expect(prepared.externalCalls.model).toBe(1);
+    expect(prepared.lines).toEqual([expect.objectContaining({ part: 'estribo derecho', priceMxn: 2900 })]);
+    expect(prepared.totalMxn).toBe(2900);
+    expect(prepared.disposition).toBe('listo_para_revisar');
+
+    const rejected = await prepareHumanIntake(env, owner, { text: source }, {
+      model: async () => ({ lines: [{ part: 'puerta inventada', treatment: 'paint', priceMxn: 2900 }] }),
+    });
+    expect(rejected.lines).toEqual([]);
+    expect(rejected.disposition).toBe('requiere_correccion');
   });
 });
 

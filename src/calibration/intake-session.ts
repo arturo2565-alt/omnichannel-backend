@@ -8,8 +8,10 @@ import { imageContainsPersonalMetadata, validateCalibrationImage } from './calib
 import { importCommercialQuote } from './commercial-quote-import';
 import type { CommercialArchive } from './commercial-quote-writer';
 import {
+  applyGroundedExtraction,
   applyIntakeCorrections,
   extractHumanIntake,
+  readGroundedExtraction,
   readIntakeCorrections,
   readModelSuggestion,
   reviewTokenOf,
@@ -243,13 +245,18 @@ export async function composeIntake(
   }
   const extractStarted = Date.now();
   const extracted = extractHumanIntake(text, images.length, shas.join(','));
-  const draft = applyIntakeCorrections(extracted, readIntakeCorrections(body.corrections));
+  let draft = applyIntakeCorrections(extracted, readIntakeCorrections(body.corrections));
   const extractMs = Date.now() - extractStarted;
   let suggestion: ModelSuggestion | null = null;
   let model = 0;
-  if (draft.gaps.length > 0 && String(env.CALIBRATION_INTAKE_MODEL ?? '') === 'on' && deps.model) {
+  const unresolved = draft.lines.length === 0
+    && draft.gaps.includes('extraccion_insuficiente')
+    && !draft.gaps.some((gap) => gap === 'pieza_ambigua' || gap === 'tratamiento_incompatible' || gap === 'precio_no_entero' || gap === 'dato_personal');
+  if (unresolved && String(env.CALIBRATION_INTAKE_MODEL ?? '') === 'on' && deps.model) {
     model = 1;
-    suggestion = readModelSuggestion(await deps.model(text));
+    const proposed = await deps.model(text);
+    suggestion = readModelSuggestion(proposed);
+    draft = applyGroundedExtraction(draft, readGroundedExtraction(proposed, text));
   }
   return {
     draft,
@@ -470,7 +477,7 @@ function afInput(draft: IntakeDraft, images: Buffer[]): CalibrationImportInput {
       damage_severity: 'unknown',
       validation: 'human_confirmed',
     })),
-    visual_observations: workScopeNotes(draft),
+    visual_observations: [...workScopeNotes(draft), ...normalizationNotes(draft)],
     images,
     operator_statement: reviewedStatement(draft),
     severity: severityInput(draft),
@@ -499,7 +506,7 @@ function rqInput(draft: IntakeDraft): unknown {
       prices: money(line.priceMxn),
     })),
     quoted_total_mxn: draft.totalMxn,
-    conditions: [...workScopeNotes(draft), ...colorConditions(draft)].slice(0, 8),
+    conditions: [...normalizationNotes(draft), ...workScopeNotes(draft), ...colorConditions(draft)].slice(0, 8),
     severity: severityInput(draft),
   };
 }
@@ -562,6 +569,14 @@ function reviewedStatement(draft: IntakeDraft): string {
     ]),
     ...draft.conditions,
   ].filter(Boolean).join('\n');
+}
+
+function normalizationNotes(draft: IntakeDraft): string[] {
+  return draft.lines.flatMap((line) => (
+    line.partNormalization === 'pending'
+      ? [`La cotización declara la pieza ${line.part}. No hay equivalencia canónica; la normalización queda pendiente.`]
+      : []
+  ));
 }
 
 function workScopeNotes(draft: IntakeDraft): string[] {
