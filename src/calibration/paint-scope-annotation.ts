@@ -4,6 +4,7 @@ import { calibrationQueryAccess } from './calibration-access';
 import {
   paintCategory,
   type PaintBodywork,
+  type PaintBodyworkIntensity,
   type PaintCategory,
   type PaintCoverage,
   type PaintMode,
@@ -28,6 +29,8 @@ const WRITE_BLOCKED = [
 const MODES = new Set<PaintMode>(['same_color', 'color_change', 'unknown']);
 const COVERAGES = new Set<PaintCoverage>(['exterior', 'exterior_and_interiors', 'unknown']);
 const BODYWORK = new Set<PaintBodywork>(['included', 'not_included', 'unknown']);
+const INTENSITIES = new Set<PaintBodyworkIntensity>(['light', 'moderate', 'major', 'unknown']);
+const PROVENANCE = new Set<PaintProvenance>(['human_declaration', 'insufficient_evidence', 'authenticated_owner', 'retrospective_declaration']);
 const CLIENT_AUTHORITY = [
   'validated', 'operatorRole', 'operator_role', 'humanValidated', 'authorization',
   'authenticated_owner', 'email', 'name', 'role', 'price', 'price_mxn', 'priceMxn',
@@ -52,6 +55,7 @@ type StoredItem = {
   mode: PaintMode;
   coverage: PaintCoverage;
   bodywork: PaintBodywork;
+  bodywork_intensity?: PaintBodyworkIntensity;
   category: PaintCategory | null;
   provenance: PaintProvenance;
   authorization: 'authenticated_owner' | null;
@@ -73,6 +77,7 @@ export type PaintScopeView = {
   mode: PaintMode;
   coverage: PaintCoverage;
   bodywork: PaintBodywork;
+  bodyworkIntensity: PaintBodyworkIntensity;
   category: PaintCategory | null;
   provenance: PaintProvenance;
   historyCount: number;
@@ -113,17 +118,26 @@ export async function confirmPaintScope(
   files: PaintScopeFiles,
   env: NodeJS.ProcessEnv,
   user: AuthenticatedUser | undefined,
-  request: { subjectId: string; mode: PaintMode; coverage: PaintCoverage; bodywork: PaintBodywork; scopeReviewed: true },
+  request: {
+    subjectId: string;
+    mode: PaintMode;
+    coverage: PaintCoverage;
+    bodywork: PaintBodywork;
+    bodyworkIntensity: PaintBodyworkIntensity;
+    scopeReviewed: true;
+  },
 ): Promise<PaintScopeView> {
   const access = calibrationQueryAccess(env, user);
   if (access === 'hidden') throw new PaintScopeError('hidden');
   if (!user) throw new PaintScopeError('unauthorized');
   if (access !== 'open' || user.role !== 'owner') throw new PaintScopeError('forbidden');
   if (request.scopeReviewed !== true) throw new PaintScopeError('rejected');
+  if (!INTENSITIES.has(request.bodyworkIntensity)) throw new PaintScopeError('invalid');
   const saved = await store(files, request.subjectId, {
     mode: request.mode,
     coverage: request.coverage,
     bodywork: request.bodywork,
+    bodyworkIntensity: request.bodyworkIntensity,
     category: paintCategory(request.mode, request.coverage),
     provenance: 'authenticated_owner',
     authorization: 'authenticated_owner',
@@ -132,6 +146,33 @@ export async function confirmPaintScope(
   const view = await readPaintScope(files, request.subjectId);
   if (!view || view.annotationId !== saved.annotationId) throw new PaintScopeError('conflict');
   return view;
+}
+
+export async function recordRetrospectiveLight(
+  files: PaintScopeFiles,
+  env: NodeJS.ProcessEnv,
+  user: AuthenticatedUser | undefined,
+  request: { subjectId: string; mode: PaintMode; coverage: PaintCoverage; declarationReviewed: true },
+): Promise<{ status: 'recorded' | 'already_recorded'; view: PaintScopeView }> {
+  const access = calibrationQueryAccess(env, user);
+  if (access === 'hidden') throw new PaintScopeError('hidden');
+  if (!user) throw new PaintScopeError('unauthorized');
+  if (access !== 'open' || user.role !== 'owner') throw new PaintScopeError('forbidden');
+  if (request.declarationReviewed !== true) throw new PaintScopeError('rejected');
+  if (!MODES.has(request.mode) || !COVERAGES.has(request.coverage)) throw new PaintScopeError('invalid');
+  const saved = await store(files, request.subjectId, {
+    mode: request.mode,
+    coverage: request.coverage,
+    bodywork: 'included',
+    bodyworkIntensity: 'light',
+    category: paintCategory(request.mode, request.coverage),
+    provenance: 'retrospective_declaration',
+    authorization: 'authenticated_owner',
+    actorKey: actorKey(user.userId),
+  });
+  const view = await readPaintScope(files, request.subjectId);
+  if (!view || view.annotationId !== saved.annotationId) throw new PaintScopeError('conflict');
+  return { status: saved.status, view };
 }
 
 export async function readPaintScope(files: PaintScopeFiles, subjectId: string): Promise<PaintScopeView | null> {
@@ -152,12 +193,14 @@ export function presentPaintScope(content: string, subjectId: string): PaintScop
   if (index.subject_id !== subjectId || index.contract_version !== PAINT_SCOPE_CONTRACT_VERSION) return null;
   const current = (index.items ?? []).find((item) => item.current);
   if (!current || !MODES.has(current.mode) || !COVERAGES.has(current.coverage) || !BODYWORK.has(current.bodywork)) return null;
+  if (current.provenance != null && !PROVENANCE.has(current.provenance)) return null;
   return {
     annotationId: current.annotation_id,
     contractVersion: PAINT_SCOPE_CONTRACT_VERSION,
     mode: current.mode,
     coverage: current.coverage,
     bodywork: current.bodywork,
+    bodyworkIntensity: intensityOf(current),
     category: paintCategory(current.mode, current.coverage),
     provenance: current.provenance,
     historyCount: index.items.length,
@@ -171,6 +214,7 @@ async function store(
     mode: PaintMode;
     coverage: PaintCoverage;
     bodywork: PaintBodywork;
+    bodyworkIntensity: PaintBodyworkIntensity;
     category: PaintCategory | null;
     provenance: PaintProvenance;
     authorization: 'authenticated_owner' | null;
@@ -190,6 +234,7 @@ async function store(
     mode: next.mode,
     coverage: next.coverage,
     bodywork: next.bodywork,
+    bodywork_intensity: next.bodyworkIntensity,
     category: next.category,
     provenance: next.provenance,
     authorization: next.authorization,
@@ -205,11 +250,18 @@ async function store(
   return { status: 'recorded', annotationId };
 }
 
-function sameScope(item: StoredItem, next: { mode: PaintMode; coverage: PaintCoverage; bodywork: PaintBodywork; provenance: PaintProvenance }): boolean {
+function sameScope(item: StoredItem, next: { mode: PaintMode; coverage: PaintCoverage; bodywork: PaintBodywork; bodyworkIntensity: PaintBodyworkIntensity; provenance: PaintProvenance }): boolean {
   return item.mode === next.mode
     && item.coverage === next.coverage
     && item.bodywork === next.bodywork
+    && intensityOf(item) === next.bodyworkIntensity
     && item.provenance === next.provenance;
+}
+
+export function intensityOf(item: { bodywork_intensity?: unknown }): PaintBodyworkIntensity {
+  return INTENSITIES.has(item.bodywork_intensity as PaintBodyworkIntensity)
+    ? item.bodywork_intensity as PaintBodyworkIntensity
+    : 'unknown';
 }
 
 function parseIndex(content: string, subjectId: string): StoredIndex {
@@ -228,7 +280,7 @@ function emptyIndex(subjectId: string): StoredIndex {
 }
 
 function assertReading(reading: PaintScopeReading): void {
-  if (!MODES.has(reading.mode) || !COVERAGES.has(reading.coverage) || !BODYWORK.has(reading.bodywork)) {
+  if (!MODES.has(reading.mode) || !COVERAGES.has(reading.coverage) || !BODYWORK.has(reading.bodywork) || !INTENSITIES.has(reading.bodyworkIntensity)) {
     throw new PaintScopeError('invalid');
   }
   if (reading.category !== paintCategory(reading.mode, reading.coverage)) throw new PaintScopeError('invalid');

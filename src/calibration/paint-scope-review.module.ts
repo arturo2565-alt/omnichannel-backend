@@ -25,12 +25,13 @@ import {
   rejectPaintScopeClient,
   type PaintScopeFiles,
 } from './paint-scope-annotation';
-import type { PaintBodywork, PaintCoverage, PaintMode } from './paint-scope';
+import type { PaintBodywork, PaintBodyworkIntensity, PaintCoverage, PaintMode } from './paint-scope';
 
-const CONFIRM_KEYS = new Set(['subjectId', 'mode', 'coverage', 'bodywork', 'scopeReviewed']);
+const CONFIRM_KEYS = new Set(['subjectId', 'mode', 'coverage', 'bodywork', 'bodyworkIntensity', 'scopeReviewed']);
 const MODES = new Set(['same_color', 'color_change', 'unknown']);
 const COVERAGES = new Set(['exterior', 'exterior_and_interiors', 'unknown']);
 const BODYWORK = new Set(['included', 'not_included', 'unknown']);
+const INTENSITIES = new Set(['light', 'moderate', 'major', 'unknown']);
 
 @Controller('api/calibration')
 @UseGuards(JwtAuthGuard)
@@ -105,6 +106,7 @@ function parseConfirm(body: unknown): {
   mode: PaintMode;
   coverage: PaintCoverage;
   bodywork: PaintBodywork;
+  bodyworkIntensity: PaintBodyworkIntensity;
   scopeReviewed: true;
 } {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new PaintScopeError('invalid');
@@ -113,7 +115,7 @@ function parseConfirm(body: unknown): {
   if (typeof record.subjectId !== 'string' || !/^CQ-\d{6}$/.test(record.subjectId) || record.scopeReviewed !== true) {
     throw new PaintScopeError('rejected');
   }
-  if (!MODES.has(String(record.mode)) || !COVERAGES.has(String(record.coverage)) || !BODYWORK.has(String(record.bodywork))) {
+  if (!MODES.has(String(record.mode)) || !COVERAGES.has(String(record.coverage)) || !BODYWORK.has(String(record.bodywork)) || !INTENSITIES.has(String(record.bodyworkIntensity))) {
     throw new PaintScopeError('invalid');
   }
   return {
@@ -121,6 +123,7 @@ function parseConfirm(body: unknown): {
     mode: record.mode as PaintMode,
     coverage: record.coverage as PaintCoverage,
     bodywork: record.bodywork as PaintBodywork,
+    bodyworkIntensity: record.bodyworkIntensity as PaintBodyworkIntensity,
     scopeReviewed: true,
   };
 }

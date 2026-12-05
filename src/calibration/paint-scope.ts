@@ -6,13 +6,15 @@
 export type PaintMode = 'same_color' | 'color_change' | 'unknown';
 export type PaintCoverage = 'exterior' | 'exterior_and_interiors' | 'unknown';
 export type PaintBodywork = 'included' | 'not_included' | 'unknown';
+export type PaintBodyworkIntensity = 'light' | 'moderate' | 'major' | 'unknown';
 export type PaintCategory = 'exterior_repaint' | 'exterior_with_interiors' | 'color_change_full';
-export type PaintProvenance = 'human_declaration' | 'insufficient_evidence' | 'authenticated_owner';
+export type PaintProvenance = 'human_declaration' | 'insufficient_evidence' | 'authenticated_owner' | 'retrospective_declaration';
 
 export type PaintScopeReading = {
   mode: PaintMode;
   coverage: PaintCoverage;
   bodywork: PaintBodywork;
+  bodyworkIntensity: PaintBodyworkIntensity;
   category: PaintCategory | null;
   provenance: 'human_declaration' | 'insufficient_evidence';
 };
@@ -24,8 +26,11 @@ const ENGINE = /vano(?: del)? motor|compartimento del motor/;
 const CABIN = /tapiceri|tablero|habitaculo|vestidur|asientos/;
 const EXTERIOR_SCOPE = /bano de pintura exterior|bano exterior|repintado completo exterior|repintado exterior|solo exterior/;
 const SAME_COLOR = /repintado|bano de pintura|bano exterior/;
-const BODY_INCLUDED = /hojalateria incluida|con hojalateria|incluye hojalateria/;
+const BODY_INCLUDED = /hojalateria incluida|con hojalateria|incluye hojalateria|incluyendo hojalateria/;
 const BODY_EXCLUDED = /sin hojalateria|no incluye hojalateria/;
+const BODY_LIGHT = /hojalateria liger[oa]/;
+const BODY_MODERATE = /hojalateria media/;
+const BODY_MAJOR = /hojalateria mayor/;
 
 export function classifyPaintScope(text: string): PaintScopeReading {
   const folded = fold(text);
@@ -48,13 +53,29 @@ export function classifyPaintScope(text: string): PaintScopeReading {
       : 'unknown';
   const category = paintCategory(mode, coverage);
   const documented = category != null || (mode === 'color_change' && coverage === 'exterior');
+  const body = readBodywork(folded);
   return {
     mode,
     coverage,
-    bodywork: BODY_EXCLUDED.test(folded) ? 'not_included' : BODY_INCLUDED.test(folded) ? 'included' : 'unknown',
+    bodywork: body.bodywork,
+    bodyworkIntensity: body.intensity,
     category,
     provenance: documented ? 'human_declaration' : 'insufficient_evidence',
   };
+}
+
+function readBodywork(folded: string): { bodywork: PaintBodywork; intensity: PaintBodyworkIntensity } {
+  const signals = [BODY_LIGHT, BODY_MODERATE, BODY_MAJOR].filter((pattern) => pattern.test(folded)).length;
+  const intensity: PaintBodyworkIntensity = signals === 1
+    ? (BODY_LIGHT.test(folded) ? 'light' : BODY_MODERATE.test(folded) ? 'moderate' : 'major')
+    : 'unknown';
+  const excluded = BODY_EXCLUDED.test(folded);
+  const withoutExclusion = folded.replace(/sin hojalateria|no incluye hojalateria/g, ' ');
+  const included = BODY_INCLUDED.test(withoutExclusion) || intensity !== 'unknown';
+  if (excluded && included) return { bodywork: 'unknown', intensity: 'unknown' };
+  if (excluded) return { bodywork: 'not_included', intensity: 'unknown' };
+  if (included) return { bodywork: 'included', intensity };
+  return { bodywork: 'unknown', intensity: 'unknown' };
 }
 
 export function paintCategory(mode: PaintMode, coverage: PaintCoverage): PaintCategory | null {
@@ -69,6 +90,7 @@ export function unknownPaintScope(): PaintScopeReading {
     mode: 'unknown',
     coverage: 'unknown',
     bodywork: 'unknown',
+    bodyworkIntensity: 'unknown',
     category: null,
     provenance: 'insufficient_evidence',
   };
