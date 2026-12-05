@@ -27,6 +27,7 @@ import type { SeverityRequest } from './severity-import';
 import { openSeverityFiles } from './severity-review.module';
 import { importPaintScope } from './paint-scope-annotation';
 import { openPaintScopeFiles } from './paint-scope-review.module';
+import { importPartIntervention, interventionReading, openInterventionFiles, type InterventionFiles } from './part-intervention';
 
 /**
  * Prepara y registra un expediente humano por vez.
@@ -146,6 +147,7 @@ export async function registerHumanIntake(
     photos?: CalibrationPhotoStore;
     clock?: () => string;
     severityFiles?: SeverityFiles;
+    interventionFiles?: InterventionFiles;
     colorFiles?: ColorFiles;
     repairArchive?: RepairArchive;
     commercialArchive?: CommercialArchive;
@@ -281,6 +283,7 @@ async function writeIntake(
     photos?: CalibrationPhotoStore;
     clock?: () => string;
     severityFiles?: SeverityFiles;
+    interventionFiles?: InterventionFiles;
     colorFiles?: ColorFiles;
     repairArchive?: RepairArchive;
     commercialArchive?: CommercialArchive;
@@ -292,7 +295,7 @@ async function writeIntake(
   }
   if (draft.channel === 'af') {
     const report = await importCalibrationCase(env, afInput(draft, prepared.images), deps);
-    return finish(draft, report.result === 'ok', report.status, report.caseId, report.photoArchiveStatus, report.severity, report.color, report.category, user, env, deps.severityFiles, deps.transport);
+    return finish(draft, report.result === 'ok', report.status, report.caseId, report.photoArchiveStatus, report.severity, report.color, report.category, user, env, deps.severityFiles, deps.interventionFiles, deps.transport);
   }
   if (draft.channel === 'cq') {
     const report = await importCommercialQuote(env, cqInput(draft), deps);
@@ -316,7 +319,7 @@ async function writeIntake(
   }
   const report = await importRepairQuote(env, rqInput(draft), deps);
   const photos = prepared.images.length > 0 ? 'pending_private_archive' : 'not_provided';
-  return finish(draft, report.result === 'ok', report.status, report.quoteId, photos, report.severity, report.color, report.category, user, env, deps.severityFiles, deps.transport);
+  return finish(draft, report.result === 'ok', report.status, report.quoteId, photos, report.severity, report.color, report.category, user, env, deps.severityFiles, deps.interventionFiles, deps.transport);
 }
 
 async function finish(
@@ -331,6 +334,7 @@ async function finish(
   user: AuthenticatedUser,
   env: NodeJS.ProcessEnv,
   files: SeverityFiles | undefined,
+  interventionFiles: InterventionFiles | undefined,
   transport: typeof fetch | undefined,
 ): Promise<Pick<IntakePreview, 'disposition' | 'recordId' | 'photoArchive' | 'severityApproval' | 'colorRecord' | 'cause' | 'pendingNote'> & { verifyMs: number }> {
   const photoArchive: IntakePreview['photoArchive'] = photos === 'archived_private' ? 'archivado' : photos === 'not_provided' ? 'sin_fotografias' : 'pendiente';
@@ -393,6 +397,7 @@ async function finish(
     approvalCause = approvalCause ?? 'color_pendiente';
     pendingNote = [pendingNote, 'El color declarado no se pudo escribir.'].filter(Boolean).join(' ');
   }
+  if (recordId) await recordIntervention(env, transport, interventionFiles, recordId, draft, user);
   const shared = { recordId, photoArchive, severityApproval, colorRecord, cause: approvalCause, pendingNote, verifyMs };
   if (status === 'already_exists') return { disposition: 'ya_existe', ...shared };
   if (photoArchive === 'pendiente') return { disposition: 'evidencia_pendiente', ...shared };
@@ -476,7 +481,7 @@ function afInput(draft: IntakeDraft, images: Buffer[]): CalibrationImportInput {
     line_items: draft.lines.map((line, index) => ({
       line_id: lineId(index),
       part: line.part,
-      treatment: line.treatment === 'mount_and_paint' ? 'repair_paint' : line.treatment,
+      treatment: line.treatment,
       price_mxn: line.priceMxn,
       damage_severity: 'unknown',
       validation: 'human_confirmed',
@@ -549,6 +554,7 @@ function cqInput(draft: IntakeDraft): unknown {
 function severityInput(draft: IntakeDraft): SeverityRequest[] | null {
   const items: SeverityRequest[] = [];
   draft.lines.forEach((line, index) => {
+    if (line.charge === 'replacement_part') return;
     if (line.severity && line.severitySource === 'human_declaration') {
       items.push({ lineId: lineId(index), assessment: 'human_declaration', level: line.severity });
       return;
@@ -581,6 +587,23 @@ function normalizationNotes(draft: IntakeDraft): string[] {
       ? [`La cotización declara la pieza ${line.part}. No hay equivalencia canónica; la normalización queda pendiente.`]
       : []
   ));
+}
+
+async function recordIntervention(
+  env: NodeJS.ProcessEnv,
+  transport: typeof fetch | undefined,
+  files: InterventionFiles | undefined,
+  recordId: string,
+  draft: IntakeDraft,
+  user: AuthenticatedUser,
+): Promise<void> {
+  if (!interventionReading(draft)) return;
+  try {
+    const writer = files ?? openInterventionFiles(env, transport ?? fetch);
+    await importPartIntervention(writer, recordId, draft, user);
+  } catch {
+    return;
+  }
 }
 
 async function recordPaintScope(

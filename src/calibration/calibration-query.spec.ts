@@ -317,6 +317,9 @@ describe('consulta de calibración', () => {
     expect(calibrationPathAllowed('data/evidence/commercial/CQ-000006/links/LN-000001.json')).toBe(false);
     expect(calibrationPathAllowed('data/evidence/commercial/AF-000001/index.json')).toBe(false);
     expect(calibrationPathAllowed('data/cases/AF-000001.json')).toBe(true);
+    expect(calibrationPathAllowed('data/annotations/intervention/visual/AF-000001/index.json')).toBe(true);
+    expect(calibrationPathAllowed('data/annotations/intervention/repairs/RQ-000001/index.json')).toBe(true);
+    expect(calibrationPathAllowed('data/annotations/intervention/visual/AF-000001/../../cases/AF-000001.json')).toBe(false);
     expect(calibrationPathAllowed('data/repairs/quotes/CQ-000001.json')).toBe(false);
     expect(calibrationPathAllowed('data/repairs/quotes/../index.json')).toBe(false);
     expect(calibrationPathAllowed('data/repairs/quotes/RQ-000001.json/../../data/index.json')).toBe(false);

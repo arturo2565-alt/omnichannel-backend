@@ -82,7 +82,8 @@ function declaredSeverity(
       continue;
     }
     if (reading.levels.length !== 1) continue;
-    const targets = mentioned.length > 0 ? mentioned : current.length > 0 ? current : parts.length === 1 ? [0] : [];
+    const targets = (mentioned.length > 0 ? mentioned : current.length > 0 ? current : parts.length === 1 ? [0] : [])
+      .filter((index) => !sparePartLine(lines, index));
     if (targets.length === 0) {
       ambiguous = true;
       continue;
@@ -92,7 +93,7 @@ function declaredSeverity(
     }
   }
   lines.forEach((line, index) => {
-    if (typeof line.part !== 'string' || blocked.has(index)) return;
+    if (typeof line.part !== 'string' || blocked.has(index) || sparePartLine(lines, index)) return;
     const reading = clauseLevels(line.part);
     if (reading.ambiguous) {
       ambiguous = true;
@@ -116,6 +117,18 @@ function declaredSeverity(
   }
   if (warned) notes.push(VISUAL_SEVERITY);
   return kept.length > 0 ? kept : null;
+}
+
+function sparePartLine(lines: Array<Record<string, unknown>>, index: number): boolean {
+  const line = lines[index];
+  const part = typeof line?.part === 'string' ? fold(line.part) : '';
+  if (!part || line?.treatment !== 'replace') return false;
+  return lines.some((other) => (
+    other !== line
+    && typeof other.part === 'string'
+    && fold(other.part) === part
+    && other.treatment === 'mount_and_paint'
+  ));
 }
 
 function grant(

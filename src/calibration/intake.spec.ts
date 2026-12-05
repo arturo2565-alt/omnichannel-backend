@@ -13,6 +13,7 @@ import { minimalDecodablePng } from './calibration-image-archive.service';
 import { extractHumanIntake, readGroundedExtraction, readModelSuggestion } from './intake-extract';
 import { isAgentIntake, storedIntakeOrigin } from './intake-origin';
 import { prepareHumanIntake, registerHumanIntake } from './intake-session';
+import { importPartIntervention, presentPartIntervention, type InterventionFiles } from './part-intervention';
 import { IntakeController, parseBody } from './intake.module';
 import { SeverityError, assertSeverityRead, assertSeverityWrite, type SeverityFiles } from './severity-annotation';
 import { memoryGithub } from '../../test/calibration-memory-github';
@@ -1004,6 +1005,188 @@ describe('CAL-038 piezas fuera de catálogo', () => {
     expect(rejected.disposition).toBe('requiere_correccion');
   });
 });
+
+const JETTA = [
+  'Volkswagen Jetta GLI MK6 2013, rojo.',
+  'Refacción de puerta trasera derecha: $4,500.',
+  'Montaje y pintura de puerta trasera derecha: $4,000.',
+  'Reparación y pintura de puerta delantera derecha, daño medio-fuerte: $4,500.',
+  'Reparación y pintura de salpicadera trasera derecha, daño fuerte: $6,500.',
+  'Total: $19,500 MXN.',
+  'La puerta trasera derecha original tiene daño fuerte e irrecuperable.',
+  'Se requiere sustituirla por una refacción genérica de alta calidad, sin daño.',
+  'El importe de la refacción es un precio estimado al cliente que incluye el incremento comercial de AutoFix por conseguirla.',
+  'No es el costo real de compra del taller.',
+].join('\n');
+
+describe('CAL-042 refacción y viabilidad', () => {
+  it('separa la pieza original de la refacción y conserva los cuatro importes', () => {
+    const draft = extractHumanIntake(JETTA, 0, '');
+    expect(draft.channel).toBe('rq');
+    expect(draft.vehicle).toMatchObject({ make: 'Volkswagen', model: 'Jetta GLI', year: 2013, variant: 'MK6' });
+    expect(draft.colors.exterior).toBe('rojo');
+    expect(draft.gaps).toEqual([]);
+    expect(draft.totalMxn).toBe(19500);
+    expect(draft.lines.map((line) => [line.part, line.treatment, line.priceMxn])).toEqual([
+      ['puerta trasera derecha', 'replace', 4500],
+      ['puerta trasera derecha', 'mount_and_paint', 4000],
+      ['puerta delantera derecha', 'repair_paint', 4500],
+      ['salpicadera trasera derecha', 'repair_paint', 6500],
+    ]);
+    const replacement = draft.lines[0];
+    const mount = draft.lines[1];
+    expect(replacement.charge).toBe('replacement_part');
+    expect(replacement.severity).toBeNull();
+    expect(replacement.replacementKind).toBe('generic_high_quality');
+    expect(replacement.replacementCondition).toBe('new_undamaged');
+    expect(replacement.priceBasis).toBe('customer_estimate');
+    expect(replacement.commercialMarkupIncluded).toBe(true);
+    expect(mount.treatment).toBe('mount_and_paint');
+    expect(mount.severity).toBe('fuerte');
+    expect(mount.severityRole).toBe('original_zone');
+    expect(mount.severitySource).toBe('human_declaration');
+    expect(draft.lines[2]).toMatchObject({ severity: 'medio_fuerte', zoneViability: 'unknown', charge: 'work' });
+    expect(draft.lines[3]).toMatchObject({ severity: 'fuerte', zoneViability: 'unknown', charge: 'work' });
+    expect(draft.zones).toEqual([
+      expect.objectContaining({ part: 'puerta trasera derecha', viability: 'non_repairable', originalSeverity: 'fuerte', authorizedTreatment: 'replace' }),
+    ]);
+    expect(JSON.stringify(draft)).not.toContain('acquisition_cost');
+    expect(extractHumanIntake(JETTA, 1, 'foto').channel).toBe('af');
+    expect(extractHumanIntake(JETTA, 0, '').sourceKey).toBe(draft.sourceKey);
+  });
+
+  it('no infiere irrecuperable ni da por nueva una refacción genérica', () => {
+    const priced = extractHumanIntake([
+      'Puerta trasera derecha, refacción genérica: $4,500',
+      'Montaje y pintura de puerta trasera derecha: $4,000',
+      'Total: $8,500',
+    ].join('\n'), 0, 'generica');
+    expect(priced.lines.map((line) => line.priceMxn)).toEqual([4500, 4000]);
+    expect(priced.lines[0].replacementKind).toBeNull();
+    expect(priced.lines[0].replacementCondition).toBeNull();
+    expect(priced.lines[0].zoneViability).toBe('unknown');
+    expect(priced.totalMxn).toBe(8500);
+
+    const oem = extractHumanIntake([
+      'Refacción OEM de puerta delantera izquierda: $3,000',
+      'Montaje y pintura de puerta delantera izquierda: $2,000',
+      'Total: $5,000',
+    ].join('\n'), 0, 'oem');
+    expect(oem.lines[0]).toMatchObject({ replacementKind: 'oem', replacementCondition: null, zoneViability: 'unknown', priceBasis: 'unknown' });
+    expect(oem.lines[1].treatment).toBe('mount_and_paint');
+
+    const repairable = extractHumanIntake([
+      'Reparación y pintura de cofre, daño leve: $3,000',
+      'El cofre es reparable.',
+      'Total: $3,000',
+    ].join('\n'), 0, 'reparable');
+    expect(repairable.lines[0]).toMatchObject({ treatment: 'repair_paint', severity: 'leve', zoneViability: 'repairable', priceMxn: 3000 });
+    expect(repairable.lines[0].charge).toBe('work');
+
+    const plain = extractHumanIntake('Reparación y pintura de salpicadera trasera derecha, daño fuerte: $6,500\nTotal: $6,500\n', 0, 'fuerte');
+    expect(plain.lines[0]).toMatchObject({ severity: 'fuerte', zoneViability: 'unknown', charge: 'work', priceMxn: 6500 });
+    expect(plain.zones).toEqual([]);
+  });
+
+  it('registra RQ y AF sin fusionar importes ni duplicar la oportunidad', async () => {
+    const env = stagingEnv();
+    const route = routed();
+    const interventions = interventionMemory();
+    const before = route.github.files.get('data/cases/AF-000001.json')?.text;
+    const prepared = await prepareHumanIntake(env, owner, { text: JETTA });
+    expect(prepared.disposition).toBe('listo_para_revisar');
+    const saved = await registerHumanIntake(env, owner, {
+      text: JETTA,
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, severityFiles: route.severityFiles, interventionFiles: interventions, clock: () => '2026-12-04T18:00:00.000Z' });
+    expect(saved.recordId).toMatch(/^RQ-/);
+    expect(saved.photoArchive).toBe('sin_fotografias');
+    const quotePath = `data/repairs/quotes/${saved.recordId}.json`;
+    const quoteText = route.github.files.get(quotePath)?.text ?? '';
+    const quote = JSON.parse(quoteText);
+    expect(quote.lines.map((line: { role: string; labor: string | null; prices: { quoted: { amount_mxn: number } } }) => [
+      line.role,
+      line.labor,
+      line.prices.quoted.amount_mxn,
+    ])).toEqual([
+      ['part', null, 4500],
+      ['labor', 'mount_and_paint', 4000],
+      ['labor', 'repair', 4500],
+      ['labor', 'repair', 6500],
+    ]);
+    expect(quote.quoted_total_mxn).toBe(19500);
+    expect(quoteText).not.toContain('customer_estimate');
+    expect(quoteText).not.toContain('non_repairable');
+    expect(quoteText).not.toContain('acquisition_cost');
+    const note = presentPartIntervention([...interventions.files.values()][0]?.content ?? '', saved.recordId ?? '');
+    expect(note?.zones[0]).toMatchObject({ viability: 'non_repairable', originalSeverity: 'fuerte', authorizedTreatment: 'replace', provenance: 'human_declaration' });
+    expect(note?.parts[0]).toMatchObject({
+      lineId: 'L01',
+      kind: 'generic_high_quality',
+      condition: 'new_undamaged',
+      priceBasis: 'customer_estimate',
+      commercialMarkupIncluded: true,
+      amountMxn: 4500,
+    });
+    expect(JSON.stringify(note)).not.toContain('authenticated_owner');
+    expect(JSON.stringify(note)).not.toContain('acquisition_cost');
+    const again = await importPartIntervention(interventions, saved.recordId ?? '', extractHumanIntake(JETTA, 0, ''), owner);
+    expect(again.status).toBe('already_recorded');
+    expect(route.github.files.get(quotePath)?.text).toBe(quoteText);
+    const repeated = await registerHumanIntake(env, owner, {
+      text: JETTA,
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, severityFiles: route.severityFiles, interventionFiles: interventions, clock: () => '2026-12-04T18:00:00.000Z' });
+    expect(repeated.disposition).toBe('ya_existe');
+    expect(repeated.recordId).toBe(saved.recordId);
+
+    const visual = routed();
+    const visualNotes = interventionMemory();
+    const photos = photosOf([minimalDecodablePng([12, 18, 24])]);
+    const visualPrepared = await prepareHumanIntake(env, owner, { text: JETTA, photos });
+    const visualSaved = await registerHumanIntake(env, owner, {
+      text: JETTA,
+      photos,
+      reviewToken: visualPrepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: visual.transport, photos: visual.photos, severityFiles: visual.severityFiles, interventionFiles: visualNotes, clock: () => '2026-12-04T18:00:00.000Z' });
+    expect(visualSaved.recordId).toMatch(/^AF-/);
+    expect(visualSaved.recordId).not.toBe(saved.recordId);
+    expect(visual.github.files.get('data/cases/AF-000001.json')?.text).toBe(before);
+    const stored = JSON.parse(visual.github.files.get(`data/cases/${visualSaved.recordId}.json`)?.text ?? '{}');
+    expect(stored.line_items.map((line: { treatment: string; price_mxn: number; damage_severity: string }) => [line.treatment, line.price_mxn, line.damage_severity])).toEqual([
+      ['replace', 4500, 'unknown'],
+      ['mount_and_paint', 4000, 'unknown'],
+      ['repair_paint', 4500, 'unknown'],
+      ['repair_paint', 6500, 'unknown'],
+    ]);
+    const severityText = [...visual.github.files.entries()].filter(([path]) => path.includes('/annotations/severity/')).map(([, file]) => file.text).join('\n');
+    expect(severityText).toContain('"line_id": "L02"');
+    expect(severityText).not.toContain('"line_id": "L01"');
+    const storedNote = [...visualNotes.files.values()][0]?.content;
+    await expect(importPartIntervention(visualNotes, visualSaved.recordId ?? '', extractHumanIntake(JETTA, 1, 'foto'), { ...owner, role: 'agent' })).rejects.toMatchObject({ code: 'forbidden' });
+    expect([...visualNotes.files.values()][0]?.content).toBe(storedNote);
+  });
+});
+
+function interventionMemory(): InterventionFiles & { files: Map<string, { content: string; sha: string }> } {
+  const files = new Map<string, { content: string; sha: string }>();
+  return {
+    files,
+    async read(path) {
+      return files.get(path) ?? null;
+    },
+    async write(path, content, sha) {
+      const current = files.get(path);
+      if ((sha == null) !== (current == null) || (sha != null && current?.sha !== sha)) throw new Error('conflict');
+      const next = `iv-${files.size + 1}`;
+      files.set(path, { content, sha: next });
+      return next;
+    },
+  };
+}
 
 function pngChunk(type: string, data: Buffer): Buffer {
   const length = Buffer.alloc(4);

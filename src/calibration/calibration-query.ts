@@ -3,6 +3,7 @@ import { evidenceByteTarget, evidenceIndexPath, evidenceReviewMatches, presentEv
 import { presentSeverityCatalog, presentSeverityIndex, severitySubjectPath, severityZoneForLine } from './severity-annotation';
 import { colorSubjectPath, presentColorIndex } from './color-annotation';
 import { paintScopeSubjectPath, presentPaintScope, type PaintScopeView } from './paint-scope-annotation';
+import { interventionSubjectPath, presentPartIntervention, type InterventionView } from './part-intervention';
 import type { PaintCategory } from './paint-scope';
 import { presentVehicle, type VehiclePresentation } from './vehicle-presentation';
 
@@ -28,7 +29,7 @@ const PHONE = /\d{10,}/;
 const PLATE = /\b[A-Z]{3}-?\d{3,4}(?:-?[A-Z])?\b/;
 const SERVICES = new Set(['exterior_bath', 'bath_with_bodywork', 'color_change']);
 const WORK = new Set(['bodywork', 'disassembly', 'interior_frames']);
-const TREATMENTS = new Set(['repair_paint', 'paint', 'replace_paint', 'replace', 'other', 'uncertain']);
+const TREATMENTS = new Set(['repair_paint', 'paint', 'replace_paint', 'replace', 'mount_and_paint', 'other', 'uncertain']);
 const EVIDENCE = new Set(['customer_provided', 'visual_inference', 'unknown']);
 const COMMERCIAL_EVIDENCE = new Set(['customer_provided', 'unknown']);
 const ARCHIVE = new Set(['not_provided', 'pending_private_archive', 'archived_private']);
@@ -92,7 +93,9 @@ export function calibrationPathAllowed(path: string): boolean {
     || /^data\/annotations\/color\/visual\/AF-\d{6}\/index\.json$/.test(path)
     || /^data\/annotations\/color\/repairs\/RQ-\d{6}\/index\.json$/.test(path)
     || /^data\/annotations\/color\/commercial\/CQ-\d{6}\/index\.json$/.test(path)
-    || /^data\/annotations\/paint-scope\/commercial\/CQ-\d{6}\/index\.json$/.test(path);
+    || /^data\/annotations\/paint-scope\/commercial\/CQ-\d{6}\/index\.json$/.test(path)
+    || /^data\/annotations\/intervention\/visual\/AF-\d{6}\/index\.json$/.test(path)
+    || /^data\/annotations\/intervention\/repairs\/RQ-\d{6}\/index\.json$/.test(path);
 }
 
 export async function readCalibrationSummary(archive: CalibrationArchive) {
@@ -153,7 +156,7 @@ export async function readCalibrationCase(archive: CalibrationArchive, caseId: s
   if (!CASE_ID.test(caseId)) throw new CalibrationQueryError('invalid');
   const record = await readCaseRecord(archive, caseId);
   if (!record) throw new CalibrationQueryError('missing');
-  return withoutRecordedAt(await withColorAnnotation(archive, await withLineSeverity(archive, record, caseId), caseId));
+  return withoutRecordedAt(await withIntervention(archive, await withColorAnnotation(archive, await withLineSeverity(archive, record, caseId), caseId), caseId));
 }
 
 export async function listCalibrationOpportunities(archive: CalibrationArchive, query: QueryList) {
@@ -324,7 +327,7 @@ export async function readCalibrationRepair(archive: CalibrationArchive, quoteId
   return {
     ...detail,
     revisions: await Promise.all(detail.revisions.map(async (revision) => (
-      withoutRecordedAt(await withColorAnnotation(archive, await withLineSeverity(archive, revision, revision.id), revision.id))
+      withoutRecordedAt(await withIntervention(archive, await withColorAnnotation(archive, await withLineSeverity(archive, revision, revision.id), revision.id), revision.id))
     ))),
   };
 }
@@ -475,6 +478,17 @@ async function readPaintScopeView(archive: CalibrationArchive, subjectId: string
   } catch {
     return null;
   }
+}
+
+async function withIntervention<T>(archive: CalibrationArchive, record: T, subjectId: string): Promise<T & { intervention: InterventionView | null }> {
+  let intervention: InterventionView | null = null;
+  try {
+    const text = await readText(archive, interventionSubjectPath(subjectId));
+    intervention = text ? presentPartIntervention(text, subjectId) : null;
+  } catch {
+    intervention = null;
+  }
+  return { ...record, intervention };
 }
 
 async function withColorAnnotation<T>(archive: CalibrationArchive, record: T, subjectId: string): Promise<T & { colorAnnotation: ReturnType<typeof presentColorIndex>[number] | null }> {

@@ -39,7 +39,7 @@ const GENERIC_ZONE = new Set([
   'pintura', 'mano de obra', 'hojalateria', 'reparacion', 'montaje', 'servicio',
   'general', 'varios', 'refaccion', 'labor', 'trabajo', 'global', 'piezas',
 ]);
-const AF_TREATMENTS = new Set(['repair_paint', 'paint', 'replace_paint', 'replace', 'other', 'uncertain']);
+const AF_TREATMENTS = new Set(['repair_paint', 'paint', 'replace_paint', 'replace', 'mount_and_paint', 'other', 'uncertain']);
 
 export class SeverityError extends Error {
   constructor(readonly code: 'invalid' | 'missing' | 'conflict' | 'rejected' | 'limit' | 'forbidden' | 'unauthorized' | 'hidden') {
