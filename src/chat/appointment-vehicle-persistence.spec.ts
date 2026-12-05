@@ -149,6 +149,29 @@ function draftOf(conversations: { rows: Record<string, any>[] }, id: string) {
   return conversations.rows.find((row) => row.id === id)?.appointmentDraft;
 }
 
+/** Miércoles 2 de diciembre de 2026, 10:00 en Ciudad de México. */
+const WORKSHOP_REFERENCE = new Date('2026-12-02T16:00:00.000Z');
+/** «Mañana a las 10» desde esa referencia: jueves 3 de diciembre de 2026, 10:00. */
+const THURSDAY_TEN_UTC = '2026-12-03T16:00:00.000Z';
+/** Domingo siguiente, 10:00 en Ciudad de México. */
+const SUNDAY_TEN_UTC = '2026-12-06T16:00:00.000Z';
+
+function useWorkshopClock(): void {
+  jest.useFakeTimers({
+    now: WORKSHOP_REFERENCE,
+    doNotFake: [
+      'nextTick',
+      'queueMicrotask',
+      'setImmediate',
+      'clearImmediate',
+      'setInterval',
+      'clearInterval',
+      'setTimeout',
+      'clearTimeout',
+    ],
+  });
+}
+
 function labEnv(): NodeJS.ProcessEnv {
   return {
     PEGAZUZ_ENV: 'staging',
@@ -174,9 +197,11 @@ describe('PEG-032F persistencia del vehículo declarado', () => {
 
   beforeEach(() => {
     process.env = labEnv();
+    useWorkshopClock();
   });
 
   afterEach(() => {
+    jest.useRealTimers();
     process.env = previous;
   });
 
@@ -242,7 +267,7 @@ describe('PEG-032F persistencia del vehículo declarado', () => {
     await (service as any).rememberDeclaredAppointmentContext(conversation, 'Ana Ensayo');
     await (service as any).rememberDeclaredAppointmentContext(conversation, '5512345678');
     const ready = draftOf(conversations, created.id);
-    expect(ready.requestedDateTime).toEqual(expect.any(String));
+    expect(ready.requestedDateTime).toBe(THURSDAY_TEN_UTC);
     expect(ready.clientName.value).toBe('Ana Ensayo');
     expect(ready.phone.value).toBe('5512345678');
 
@@ -324,6 +349,7 @@ describe('PEG-032F persistencia del vehículo declarado', () => {
       conversation(),
       'Mañana a las 10',
     );
+    expect(draftOf(conversations, created.id)?.requestedDateTime).toBe(THURSDAY_TEN_UTC);
     await (service as any).rememberDeclaredAppointmentContext(conversation(), 'Ana Ensayo');
     await (service as any).rememberDeclaredAppointmentContext(conversation(), '5512345678');
     const when = workshopNaiveIsoFromUtc(
@@ -342,6 +368,35 @@ describe('PEG-032F persistencia del vehículo declarado', () => {
     expect(toAppointmentRealtimePayload(STAGING_TALLER_ID, appointments.rows[0] as any).vehicle).toBe(
       'Mazda 2 2023',
     );
+  });
+
+  it('rechaza una cita pedida para domingo', async () => {
+    const { service, conversations, appointments } = harness();
+    const created = await service.createLabConversation(owner, {});
+    const conversation = conversations.rows.find((row) => row.id === created.id);
+    await (service as any).rememberDeclaredAppointmentContext(conversation, 'El domingo a las 10');
+    await (service as any).rememberDeclaredAppointmentContext(conversation, 'Ana Ensayo');
+    await (service as any).rememberDeclaredAppointmentContext(conversation, '5512345678');
+    const draft = draftOf(conversations, created.id);
+    expect(draft.interpretedDateTime).toBe(SUNDAY_TEN_UTC);
+    expect(draft.requestedDateTime).toBeNull();
+    expect(draft.scheduleStatus).toBe('closed');
+    expect(draft.clientName.value).toBe('Ana Ensayo');
+    expect(draft.phone.value).toBe('5512345678');
+
+    const saved = await (service as any).executeCreateAppointmentTool(
+      JSON.stringify({
+        dateTime: '2026-12-06T10:00:00',
+        clientName: 'Ana Ensayo',
+        phone: '5512345678',
+        vehicleInfo: 'Mazda 2',
+      }),
+      conversation,
+    );
+    expect(saved.success).toBe(false);
+    expect(saved.error).toContain('2026-12-06');
+    expect(saved.error).toContain('cerrado');
+    expect(appointments.rows).toHaveLength(0);
   });
 
   it('serializa escrituras concurrentes y no pisa el resto de la conversación', async () => {
