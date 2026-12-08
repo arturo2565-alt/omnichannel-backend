@@ -1,5 +1,6 @@
 import { inflateSync } from 'node:zlib';
 import { detectCalibrationImageFormat } from './calibration-image-archive.service';
+import { classifyPaintColor } from './paint-class';
 
 /**
  * Muestra el color de carrocería en PNG RGB de 8 bits.
@@ -14,6 +15,17 @@ export type BodyColorSample = {
 };
 
 const NAMES = ['rojo', 'naranja', 'amarillo', 'verde', 'azul', 'guinda', 'blanco', 'negro'] as const;
+
+export function structuredBodyColor(sample: BodyColorSample) {
+  const classified = classifyPaintColor(sample.status === 'clear' ? sample.color : null, null);
+  return {
+    literalColor: classified.literalColor,
+    baseColor: classified.baseColor,
+    paintSystem: null,
+    oemColorGuess: null,
+    inferenceMethod: sample.method,
+  };
+}
 
 export function inferBodyColor(images: readonly Buffer[]): BodyColorSample {
   if (images.length === 0) return { color: null, method: 'body_pixel_sample', status: 'none' };

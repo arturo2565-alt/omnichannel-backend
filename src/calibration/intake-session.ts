@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
 import { calibrationQueryAccess } from './calibration-access';
-import type { ColorFiles } from './color-annotation';
+import { confirmVehicleColor, type ColorFiles } from './color-annotation';
 import type { CalibrationPhotoStore } from './calibration-engine';
 import { importCalibrationCase, type CalibrationImportInput } from './calibration-import';
 import { imageContainsPersonalMetadata, validateCalibrationImage } from './calibration-image-archive.service';
@@ -34,6 +34,8 @@ import {
   type InternalDamageFiles,
 } from './internal-damage';
 import { openInternalDamageFiles } from './internal-damage-review.module';
+import { openColorFiles } from './color-review.module';
+import { classifyPaintColor, type BaseColor, type PaintSystem } from './paint-class';
 
 /**
  * Prepara y registra un expediente humano por vez.
@@ -97,6 +99,7 @@ export type IntakeBody = {
   reviewToken?: unknown;
   intakeReviewed?: unknown;
   internalDamage?: unknown;
+  paintClass?: unknown;
   origin?: unknown;
   intake_origin?: unknown;
 };
@@ -170,6 +173,7 @@ export async function registerHumanIntake(
   const token = reviewTokenOf(prepared.draft, prepared.photoShas);
   const reviewed = body.intakeReviewed === true && body.reviewToken === token && prepared.draft.gaps.length === 0;
   const internalChoice = readInternalDamageChoice(body.internalDamage, prepared.draft.internalDamage);
+  const paintChoice = readPaintClass(body.paintClass);
   const validateMs = prepared.timings.validateMs + (Date.now() - validateStarted);
   if (!reviewed) {
     return previewOf(prepared, {
@@ -211,6 +215,7 @@ export async function registerHumanIntake(
     const recorded = await writeIntake(env, user as AuthenticatedUser, prepared, { ...deps, transport, photos });
     if (recorded.recordId && recorded.disposition !== 'requiere_correccion' && recorded.disposition !== 'error_recuperable') {
       await persistInternalDamage(env, user as AuthenticatedUser, prepared.draft, internalChoice, recorded.recordId, deps.internalDamageFiles, transport);
+      await persistPaintClass(env, user as AuthenticatedUser, prepared.draft, paintChoice, recorded.recordId, deps.colorFiles, transport);
     }
     return previewOf(prepared, {
       disposition: recorded.disposition,
@@ -680,6 +685,64 @@ function colorConditions(draft: IntakeDraft): string[] {
     ? [`Color exterior: ${draft.colors.exterior}`]
     : [];
   return [...color, ...draft.conditions].slice(0, 8);
+}
+
+const BASE_LABEL: Record<BaseColor, string> = {
+  WHITE: 'blanco',
+  BLACK: 'negro',
+  GRAY_SILVER: 'gris',
+  RED: 'rojo',
+  BLUE: 'azul',
+  GREEN_YELLOW: 'verde',
+  OTHER: 'otro',
+};
+
+function readPaintClass(value: unknown): { baseColor: BaseColor; paintSystem: PaintSystem | null } | null {
+  if (value == null) return null;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new IntakeAccessError('rejected');
+  const record = value as Record<string, unknown>;
+  if (record.reviewed !== true) throw new IntakeAccessError('rejected');
+  if (Object.keys(record).some((key) => key !== 'reviewed' && key !== 'baseColor' && key !== 'paintSystem')) {
+    throw new IntakeAccessError('rejected');
+  }
+  const bases = new Set(['WHITE', 'BLACK', 'GRAY_SILVER', 'RED', 'BLUE', 'GREEN_YELLOW', 'OTHER']);
+  const systems = new Set(['STANDARD', 'PEARL_TRICOAT', 'SPECIAL_MATTE']);
+  if (typeof record.baseColor !== 'string' || !bases.has(record.baseColor)) throw new IntakeAccessError('rejected');
+  if (record.paintSystem != null && (typeof record.paintSystem !== 'string' || !systems.has(record.paintSystem))) {
+    throw new IntakeAccessError('rejected');
+  }
+  return {
+    baseColor: record.baseColor as BaseColor,
+    paintSystem: (record.paintSystem ?? null) as PaintSystem | null,
+  };
+}
+
+async function persistPaintClass(
+  env: NodeJS.ProcessEnv,
+  user: AuthenticatedUser,
+  draft: IntakeDraft,
+  choice: { baseColor: BaseColor; paintSystem: PaintSystem | null } | null,
+  subjectId: string,
+  files: ColorFiles | undefined,
+  transport: typeof fetch | undefined,
+): Promise<void> {
+  if (!choice) return;
+  const literal = classifyPaintColor(draft.colors.exterior, null).baseColor === choice.baseColor
+    ? draft.colors.exterior ?? BASE_LABEL[choice.baseColor]
+    : BASE_LABEL[choice.baseColor];
+  try {
+    const writer = files ?? openColorFiles(env, transport ?? fetch);
+    await confirmVehicleColor(writer, env, user, {
+      subjectId,
+      exteriorColor: literal,
+      requestedColor: draft.colors.requested,
+      baseColor: choice.baseColor,
+      paintSystem: choice.paintSystem,
+      colorReviewed: true,
+    });
+  } catch {
+    return;
+  }
 }
 
 function readInternalDamageChoice(value: unknown, findings: IntakeDraft['internalDamage']): boolean | null {

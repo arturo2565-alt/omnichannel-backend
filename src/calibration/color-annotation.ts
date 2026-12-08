@@ -2,6 +2,14 @@ import { createHash } from 'node:crypto';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
 import { calibrationQueryAccess } from './calibration-access';
 import { clearCalibrationReadCache } from './calibration-read-cache';
+import {
+  classifyPaintColor,
+  finishTokenForSystem,
+  paintSystemOfFinish,
+  type BaseColor,
+  type OemColorGuess,
+  type PaintSystem,
+} from './paint-class';
 
 /**
  * Anotación color-v1 del vehículo. No reescribe el expediente ni el precio.
@@ -33,9 +41,10 @@ const IMPORT_FIELDS = new Set([
   'exteriorColor', 'exteriorProvenance', 'requestedColor', 'requestedProvenance',
   'originalColor', 'originalProvenance',
   'finish', 'finishProvenance', 'paintCode', 'paintCodeProvenance',
+  'baseColor', 'baseColorProvenance', 'paintSystem', 'paintSystemProvenance', 'oemColorGuess',
   'inferenceMethod', 'inferenceStatus',
 ]);
-const CONFIRM_FIELDS = new Set(['subjectId', 'exteriorColor', 'requestedColor', 'finish', 'paintCode', 'colorReviewed']);
+const CONFIRM_FIELDS = new Set(['subjectId', 'exteriorColor', 'requestedColor', 'finish', 'paintCode', 'colorReviewed', 'baseColor', 'paintSystem', 'oemColorGuess']);
 const CLIENT_AUTHORITY = [
   'validated', 'operatorRole', 'operator_role', 'humanValidated', 'human_validated',
   'confirmation', 'email', 'name', 'role', 'price', 'price_mxn', 'priceMxn',
@@ -65,6 +74,11 @@ export type ColorReading = {
   finishProvenance: 'human_declaration' | null;
   paintCode: string | null;
   paintCodeProvenance: 'human_declaration' | null;
+  baseColor?: BaseColor | null;
+  baseColorProvenance?: ColorDatumProvenance | null;
+  paintSystem?: PaintSystem | null;
+  paintSystemProvenance?: ColorDatumProvenance | null;
+  oemColorGuess?: OemColorGuess | null;
   inferenceMethod?: 'body_pixel_sample' | null;
   inferenceStatus?: 'clear' | 'ambiguous' | 'contradictory' | null;
 };
@@ -83,6 +97,13 @@ export type ColorNote = {
   finishProvenance: ColorProvenance | null;
   paintCode: string | null;
   paintCodeProvenance: ColorProvenance | null;
+  literalColor: string | null;
+  baseColor: BaseColor | null;
+  baseColorProvenance: ColorProvenance | null;
+  baseColorSource: 'stored' | 'color-v1-projection' | null;
+  paintSystem: PaintSystem | null;
+  paintSystemProvenance: ColorProvenance | null;
+  oemColorGuess: OemColorGuess | null;
   inferenceMethod: 'body_pixel_sample' | null;
   inferenceStatus: 'clear' | 'ambiguous' | 'contradictory' | null;
   history: Array<Omit<ColorNote, 'history'>>;
@@ -103,6 +124,11 @@ type StoredItem = {
   finish_provenance: ColorProvenance | null;
   paint_code: string | null;
   paint_code_provenance: ColorProvenance | null;
+  base_color?: BaseColor | null;
+  base_color_provenance?: ColorProvenance | null;
+  paint_system?: PaintSystem | null;
+  paint_system_provenance?: ColorProvenance | null;
+  oem_color_guess?: OemColorGuess | null;
   inference_method?: 'body_pixel_sample' | null;
   inference_status?: 'clear' | 'ambiguous' | 'contradictory' | null;
   status: ColorStatus;
@@ -153,6 +179,17 @@ export async function importColorReading(
 ): Promise<{ status: 'recorded' | 'already_recorded' | 'retained' | 'conflict'; annotationId: string }> {
   rejectClientFields(reading, IMPORT_FIELDS);
   assertReading(reading);
+  const classified = classifyPaintColor(reading.exteriorColor, reading.finish);
+  const baseColor = reading.baseColor === undefined ? classified.baseColor : reading.baseColor;
+  const paintSystem = reading.paintSystem === undefined ? classified.paintSystem : reading.paintSystem;
+  const guess = reading.oemColorGuess
+    ? {
+      code: reading.inferenceMethod === 'body_pixel_sample' ? null : reading.oemColorGuess.code,
+      name: reading.oemColorGuess.name,
+      provenance: 'visual_inference' as const,
+      authoritative: false as const,
+    }
+    : null;
   const stored = await storeColor(files, subjectId, {
     exteriorColor: reading.exteriorColor,
     exteriorProvenance: reading.exteriorProvenance,
@@ -164,6 +201,11 @@ export async function importColorReading(
     finishProvenance: reading.finishProvenance,
     paintCode: reading.paintCode,
     paintCodeProvenance: reading.paintCodeProvenance,
+    baseColor,
+    baseColorProvenance: baseColor ? (reading.baseColorProvenance ?? reading.exteriorProvenance) : null,
+    paintSystem,
+    paintSystemProvenance: paintSystem ? (reading.paintSystemProvenance ?? reading.finishProvenance) : null,
+    oemColorGuess: guess,
     inferenceMethod: reading.inferenceMethod ?? null,
     inferenceStatus: reading.inferenceStatus ?? null,
     status: readingStatus(reading),
@@ -183,6 +225,9 @@ export async function confirmVehicleColor(
     requestedColor?: string | null;
     finish?: string | null;
     paintCode?: string | null;
+    baseColor?: BaseColor | null;
+    paintSystem?: PaintSystem | null;
+    oemColorGuess?: OemColorGuess | null;
     colorReviewed: true;
   },
 ): Promise<{ status: 'validated' | 'already_validated'; annotationId: string }> {
@@ -194,11 +239,21 @@ export async function confirmVehicleColor(
   if (request.colorReviewed !== true) throw new ColorError('rejected');
   if (!SUBJECT_ID.test(request.subjectId) || !isColor(request.exteriorColor)) throw new ColorError('invalid');
   const requested = request.requestedColor ?? null;
-  const finish = request.finish ?? null;
+  const paintSystem = request.paintSystem === undefined ? null : request.paintSystem;
+  const finish = request.finish === undefined ? finishTokenForSystem(paintSystem) : request.finish;
   const paintCode = request.paintCode ?? null;
+  const baseColor = request.baseColor === undefined ? classifyPaintColor(request.exteriorColor, finish).baseColor : request.baseColor;
   if (requested != null && !isColor(requested)) throw new ColorError('invalid');
   if (finish != null && !FINISH_TEXT.test(finish)) throw new ColorError('rejected');
   if (paintCode != null && !PAINT_CODE.test(paintCode)) throw new ColorError('rejected');
+  if (baseColor != null && !['WHITE', 'BLACK', 'GRAY_SILVER', 'RED', 'BLUE', 'GREEN_YELLOW', 'OTHER'].includes(baseColor)) {
+    throw new ColorError('rejected');
+  }
+  if (paintSystem != null && !['STANDARD', 'PEARL_TRICOAT', 'SPECIAL_MATTE'].includes(paintSystem)) throw new ColorError('rejected');
+  const guess = request.oemColorGuess
+    ? { code: request.oemColorGuess.code, name: request.oemColorGuess.name, provenance: 'visual_inference' as const, authoritative: false as const }
+    : null;
+  if (guess?.code && paintCode && guess.code.toLowerCase() === paintCode.toLowerCase()) guess.code = null;
   const stored = await storeColor(files, request.subjectId, {
     exteriorColor: request.exteriorColor.trim(),
     exteriorProvenance: 'authenticated_owner',
@@ -210,6 +265,11 @@ export async function confirmVehicleColor(
     finishProvenance: finish ? 'authenticated_owner' : null,
     paintCode,
     paintCodeProvenance: paintCode ? 'authenticated_owner' : null,
+    baseColor,
+    baseColorProvenance: baseColor ? 'authenticated_owner' : null,
+    paintSystem,
+    paintSystemProvenance: paintSystem ? 'authenticated_owner' : null,
+    oemColorGuess: guess,
     status: 'validated',
     authorization: 'authenticated_owner',
     actorKey: actorKey(user.userId),
@@ -269,6 +329,11 @@ async function storeColor(
     finishProvenance: ColorProvenance | null;
     paintCode: string | null;
     paintCodeProvenance: ColorProvenance | null;
+    baseColor?: BaseColor | null;
+    baseColorProvenance?: ColorProvenance | null;
+    paintSystem?: PaintSystem | null;
+    paintSystemProvenance?: ColorProvenance | null;
+    oemColorGuess?: OemColorGuess | null;
     inferenceMethod?: 'body_pixel_sample' | null;
     inferenceStatus?: 'clear' | 'ambiguous' | 'contradictory' | null;
     status: ColorStatus;
@@ -324,6 +389,7 @@ async function storeColor(
     finish_provenance: next.finishProvenance,
     paint_code: next.paintCode,
     paint_code_provenance: next.paintCodeProvenance,
+    ...extensionOf(next),
     inference_method: next.inferenceMethod ?? null,
     inference_status: next.inferenceStatus ?? null,
     status: next.status,
@@ -346,6 +412,7 @@ async function storeColor(
     finish_provenance: next.finishProvenance,
     paint_code: next.paintCode,
     paint_code_provenance: next.paintCodeProvenance,
+    ...extensionOf(next),
     inference_method: next.inferenceMethod ?? null,
     inference_status: next.inferenceStatus ?? null,
     status: next.status,
@@ -445,9 +512,45 @@ function publicItem(item: StoredItem | null): StoredItem | null {
   if ((item.original_color == null) !== (item.original_provenance == null)) return null;
   if (item.finish == null && item.finish_provenance != null) return null;
   if (item.paint_code == null && item.paint_code_provenance != null) return null;
+  if (item.base_color != null && item.base_color_provenance == null) return null;
+  if (item.paint_system != null && item.paint_system_provenance == null) return null;
+  if (item.oem_color_guess && (item.oem_color_guess.authoritative !== false || item.oem_color_guess.provenance !== 'visual_inference')) return null;
   const serialized = JSON.stringify(item).toLowerCase();
   if (serialized.includes('@') || serialized.includes('operator_role') || serialized.includes('price')) return null;
   return item;
+}
+
+function extensionOf(next: {
+  baseColor?: BaseColor | null;
+  baseColorProvenance?: ColorProvenance | null;
+  paintSystem?: PaintSystem | null;
+  paintSystemProvenance?: ColorProvenance | null;
+  oemColorGuess?: OemColorGuess | null;
+}): Partial<StoredItem> {
+  if (!next.baseColor && !next.paintSystem && !next.oemColorGuess) return {};
+  return {
+    ...(next.baseColor ? { base_color: next.baseColor, base_color_provenance: next.baseColorProvenance ?? null } : {}),
+    ...(next.paintSystem ? { paint_system: next.paintSystem, paint_system_provenance: next.paintSystemProvenance ?? null } : {}),
+    ...(next.oemColorGuess ? { oem_color_guess: { ...next.oemColorGuess, authoritative: false as const, provenance: 'visual_inference' as const, code: next.oemColorGuess.code } } : {}),
+  };
+}
+
+function presentedClass(item: Partial<StoredItem>): Pick<ColorNote, 'literalColor' | 'baseColor' | 'baseColorProvenance' | 'baseColorSource' | 'paintSystem' | 'paintSystemProvenance' | 'oemColorGuess'> {
+  const literal = item.exterior_color ?? null;
+  const storedBase = item.base_color ?? null;
+  const baseColor = storedBase ?? classifyPaintColor(literal, null).baseColor;
+  const paintSystem = item.paint_system ?? paintSystemOfFinish(item.finish ?? null);
+  return {
+    literalColor: literal,
+    baseColor,
+    baseColorProvenance: item.base_color_provenance ?? (baseColor ? item.exterior_provenance ?? null : null),
+    baseColorSource: storedBase ? 'stored' : baseColor ? 'color-v1-projection' : null,
+    paintSystem,
+    paintSystemProvenance: item.paint_system_provenance ?? (paintSystem ? item.finish_provenance ?? null : null),
+    oemColorGuess: item.oem_color_guess
+      ? { ...item.oem_color_guess, authoritative: false, provenance: 'visual_inference' }
+      : null,
+  };
 }
 
 function publicNote(item: StoredItem): Omit<ColorNote, 'history'> {
@@ -465,6 +568,7 @@ function publicNote(item: StoredItem): Omit<ColorNote, 'history'> {
     finishProvenance: item.finish_provenance,
     paintCode: item.paint_code,
     paintCodeProvenance: item.paint_code_provenance,
+    ...presentedClass(item),
     inferenceMethod: item.inference_method ?? null,
     inferenceStatus: item.inference_status ?? null,
   };
@@ -481,11 +585,29 @@ function sameColor(current: StoredItem | null, next: {
   finishProvenance: ColorProvenance | null;
   paintCode: string | null;
   paintCodeProvenance: ColorProvenance | null;
+  baseColor?: BaseColor | null;
+  baseColorProvenance?: ColorProvenance | null;
+  paintSystem?: PaintSystem | null;
+  paintSystemProvenance?: ColorProvenance | null;
+  oemColorGuess?: OemColorGuess | null;
   inferenceMethod?: 'body_pixel_sample' | null;
   inferenceStatus?: 'clear' | 'ambiguous' | 'contradictory' | null;
   status: ColorStatus;
 }): boolean {
   if (!current) return false;
+  const currentClass = presentedClass(current);
+  const nextClass = presentedClass({
+    exterior_color: next.exteriorColor,
+    finish: next.finish,
+    base_color: next.baseColor,
+    base_color_provenance: next.baseColorProvenance,
+    paint_system: next.paintSystem,
+    paint_system_provenance: next.paintSystemProvenance,
+    oem_color_guess: next.oemColorGuess,
+  });
+  if (currentClass.baseColor !== nextClass.baseColor || currentClass.paintSystem !== nextClass.paintSystem) return false;
+  if ((current.oem_color_guess?.name ?? null) !== (next.oemColorGuess?.name ?? null)) return false;
+  if ((current.oem_color_guess?.code ?? null) !== (next.oemColorGuess?.code ?? null)) return false;
   return current.exterior_color === next.exteriorColor
     && current.exterior_provenance === next.exteriorProvenance
     && current.requested_color === next.requestedColor

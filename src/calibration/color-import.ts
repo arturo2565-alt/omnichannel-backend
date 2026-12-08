@@ -4,6 +4,7 @@ import {
   type ColorFiles,
   type ColorReading,
 } from './color-annotation';
+import { explicitPaintPair, paintSystemOfFinish } from './paint-class';
 
 /**
  * El color es opcional. Si el expediente ya quedó guardado y la anotación
@@ -88,6 +89,10 @@ export function interpretColorStatement(value: string, options?: { paintRequest?
   if (keeping && knownChanges.length > 0) ambiguous = true;
   if (keeping && knownBaths.some((token) => knownOriginals.some((original) => fold(original) !== fold(token)) || currents.some((current) => fold(current) !== fold(token)) || (knownOriginals.length === 0 && currents.length === 0))) {
     ambiguous = true;
+  }
+  const pairedColor = explicitPaintPair(text);
+  if (currents.length === 0 && pairedColor && isColor(pairedColor.color) && knownChanges.length === 0 && knownBaths.length === 0 && knownVisuals.length === 0) {
+    currents.push(pairedColor.color);
   }
   const accounted = new Set([...knownChanges.flat(), ...knownBaths, ...knownVisuals, ...knownOriginals, ...currents, exteriorLabel, requestedLabel].filter((token): token is string => Boolean(token)).map(fold));
   if ((text.match(TOKEN) ?? []).some((token) => isColor(token) && !accounted.has(fold(token)))) ambiguous = true;
@@ -271,7 +276,12 @@ function compose(
   original: string | null,
   text: string,
 ): ColorReading {
-  const finish = single(FINISH, text);
+  const labeledFinish = single(FINISH, text);
+  const paired = explicitPaintPair(text);
+  const trailing = paired && exterior && fold(paired.color) === fold(exterior) ? paired.finish : null;
+  const finish = labeledFinish && trailing && paintSystemOfFinish(labeledFinish) !== paintSystemOfFinish(trailing)
+    ? null
+    : labeledFinish ?? trailing;
   const paintCode = single(CODE, text);
   return {
     exteriorColor: exterior,

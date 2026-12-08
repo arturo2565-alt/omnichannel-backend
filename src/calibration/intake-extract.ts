@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { detectInternalDamage, type InternalDamageFinding } from './internal-damage';
+import { classifyPaintColor, type BaseColor, type PaintSystem } from './paint-class';
 import { classifyPaintScope, unknownPaintScope, type PaintScopeReading } from './paint-scope';
 import { interpretColorStatement } from './color-import';
 import { AGENT_INTAKE_ORIGIN, HUMAN_INTAKE_ORIGIN, isAgentIntake } from './intake-origin';
@@ -168,6 +169,9 @@ export type IntakeDraft = {
     exterior: string | null;
     exteriorSource: 'human_declaration' | 'visual_inference' | null;
     requested: string | null;
+    finish: string | null;
+    baseColor: BaseColor | null;
+    paintSystem: PaintSystem | null;
   };
   lines: IntakeLine[];
   zones: IntakeZone[];
@@ -350,6 +354,9 @@ export function applyIntakeCorrections(draft: IntakeDraft, corrections: IntakeCo
   if (next.gaps.includes('total_distinto') && next.totalMxn != null && !next.notes.some((note) => note.startsWith('El total declarado'))) {
     next.notes.push(totalNote(next.totalMxn, sum));
   }
+  const classified = classifyPaintColor(next.colors.exterior, next.colors.finish);
+  next.colors.baseColor = classified.baseColor;
+  next.colors.paintSystem = classified.paintSystem;
   return next;
 }
 
@@ -657,11 +664,15 @@ function readColors(text: string, vehicleColor: string | null, vehicleColorConfl
   if (conflict) notes.push('Hay dos colores declarados. Corrige el color exterior antes de registrar.');
   const exterior = conflict ? null : vehicleColor ?? spoken;
   const source = exterior ? (vehicleColor ? 'human_declaration' : spokenSource) : null;
+  const classified = classifyPaintColor(exterior, reading?.finish ?? null);
   return {
     colors: {
       exterior,
       exteriorSource: source && exterior ? source : null,
       requested,
+      finish: reading?.finish ?? null,
+      baseColor: classified.baseColor,
+      paintSystem: classified.paintSystem,
     },
     conflict,
   };
@@ -1271,7 +1282,7 @@ function emptyDraft(photoMark: string, gaps: string[]): IntakeDraft {
     origin: HUMAN_INTAKE_ORIGIN,
     channel: 'rq',
     vehicle: { make: null, model: null, year: null, variant: null },
-    colors: { exterior: null, exteriorSource: null, requested: null },
+    colors: { exterior: null, exteriorSource: null, requested: null, finish: null, baseColor: null, paintSystem: null },
     lines: [],
     zones: [],
     internalDamage: [],

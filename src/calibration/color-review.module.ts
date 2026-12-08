@@ -25,7 +25,9 @@ import {
   type ColorFiles,
 } from './color-annotation';
 
-const CONFIRM_KEYS = new Set(['subjectId', 'exteriorColor', 'requestedColor', 'finish', 'paintCode', 'colorReviewed']);
+const CONFIRM_KEYS = new Set(['subjectId', 'exteriorColor', 'requestedColor', 'finish', 'paintCode', 'colorReviewed', 'baseColor', 'paintSystem', 'oemColorGuess']);
+const BASES = new Set(['WHITE', 'BLACK', 'GRAY_SILVER', 'RED', 'BLUE', 'GREEN_YELLOW', 'OTHER']);
+const SYSTEMS = new Set(['STANDARD', 'PEARL_TRICOAT', 'SPECIAL_MATTE']);
 const CLIENT_AUTHORITY = ['validated', 'operatorRole', 'operator_role', 'humanValidated', 'email', 'name', 'role', 'price'];
 const FINISH = /^(?:mate|brillante|perlado|metálico|metalico|metalizado|sólido|solido|tricapa|bicapa)$/iu;
 const CODE = /^[A-Za-z0-9]{2,12}$/;
@@ -105,6 +107,8 @@ function parseConfirm(body: unknown): {
   requestedColor: string | null;
   finish: string | null;
   paintCode: string | null;
+  baseColor?: 'WHITE' | 'BLACK' | 'GRAY_SILVER' | 'RED' | 'BLUE' | 'GREEN_YELLOW' | 'OTHER' | null;
+  paintSystem?: 'STANDARD' | 'PEARL_TRICOAT' | 'SPECIAL_MATTE' | null;
   colorReviewed: true;
 } {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ColorError('invalid');
@@ -119,12 +123,20 @@ function parseConfirm(body: unknown): {
   if (finish != null && (typeof finish !== 'string' || !FINISH.test(finish))) throw new ColorError('rejected');
   const paintCode = record.paintCode == null ? null : record.paintCode;
   if (paintCode != null && (typeof paintCode !== 'string' || !CODE.test(paintCode))) throw new ColorError('rejected');
+  if ('baseColor' in record && record.baseColor != null && (typeof record.baseColor !== 'string' || !BASES.has(record.baseColor))) {
+    throw new ColorError('rejected');
+  }
+  if ('paintSystem' in record && record.paintSystem != null && (typeof record.paintSystem !== 'string' || !SYSTEMS.has(record.paintSystem))) {
+    throw new ColorError('rejected');
+  }
   return {
     subjectId: record.subjectId,
     exteriorColor: record.exteriorColor.trim(),
     requestedColor: typeof requested === 'string' ? requested.trim() : null,
     finish: typeof finish === 'string' ? finish : null,
     paintCode: typeof paintCode === 'string' ? paintCode : null,
+    ...('baseColor' in record ? { baseColor: record.baseColor as 'WHITE' | 'BLACK' | 'GRAY_SILVER' | 'RED' | 'BLUE' | 'GREEN_YELLOW' | 'OTHER' | null } : {}),
+    ...('paintSystem' in record ? { paintSystem: record.paintSystem as 'STANDARD' | 'PEARL_TRICOAT' | 'SPECIAL_MATTE' | null } : {}),
     colorReviewed: true,
   };
 }
