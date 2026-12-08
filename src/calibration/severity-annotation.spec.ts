@@ -759,7 +759,7 @@ describe('severidad severity-v1', () => {
     }));
     const detail = await readCalibrationCase(archiveOf(files), 'AF-000040');
     expect(detail.lines.map((line) => line.priceMxn)).toEqual(prices);
-    expect(detail.lines.map((line) => [line.severityAnnotation?.level, line.severityAnnotation?.normalizedLevel, line.severityAnnotation?.status, line.severityAnnotation?.scaleVersion])).toEqual([
+    expect(detail.lines.map((line) => [line.severityAnnotation?.level, line.severityAnnotation?.effectiveSeverityV2, line.severityAnnotation?.status, line.severityAnnotation?.scaleVersion])).toEqual([
       ['leve', 'leve', 'validated', 'severity-v1'],
       ['medio_leve', 'leve', 'validated', 'severity-v1'],
       ['medio', 'medio', 'validated', 'severity-v1'],
@@ -767,12 +767,14 @@ describe('severidad severity-v1', () => {
       ['fuerte', 'fuerte', 'validated', 'severity-v1'],
     ]);
     expect(detail.lines.every((line) => line.severityAnnotation?.normalization === 'severity-v2-projection')).toBe(true);
-    expect(detail.lines.every((line) => line.severityAnnotation?.authorization === 'authorized_intake')).toBe(true);
+    expect(detail.lines.every((line) => line.severityAnnotation?.authorization === 'authorized_intake' && line.severityAnnotation?.provenance === 'human_declaration')).toBe(true);
     const leve = await listCalibrationSeverity(archiveOf(files), { severity: 'leve' });
+    expect(leve.items.map((item) => item.effectiveSeverityV2).sort()).toEqual(['leve', 'leve']);
     expect(leve.items.map((item) => item.level).sort()).toEqual(['leve', 'medio_leve']);
-    const exact = await listCalibrationSeverity(archiveOf(files), { severity: 'medio_leve' });
-    expect(exact.items.map((item) => item.level)).toEqual(['medio_leve']);
+    await expect(listCalibrationSeverity(archiveOf(files), { severity: 'medio_leve' })).rejects.toMatchObject({ code: 'invalid' });
+    await expect(listCalibrationSeverity(archiveOf(files), { severity: 'medio_fuerte' })).rejects.toMatchObject({ code: 'invalid' });
     const strong = await listCalibrationSeverity(archiveOf(files), { severity: 'fuerte' });
+    expect(strong.items.map((item) => item.effectiveSeverityV2).sort()).toEqual(['fuerte', 'fuerte']);
     expect(strong.items.map((item) => item.level).sort()).toEqual(['fuerte', 'medio_fuerte']);
     expect(files.writes).toEqual([]);
     expect(files.files.get('data/cases/AF-000040.json')?.content).toBe(body);
@@ -839,6 +841,71 @@ describe('severidad severity-v1', () => {
       items: [{ lineId: 'L1', annotationId: 'SV-000001', level: 'leve' }],
     })).rejects.toMatchObject({ code: 'invalid' });
     expect(files.files.get('data/commercial/quotes/CQ-000006.json')?.content).toBe(commercial);
+  });
+
+  it('proyecta AF-000045 a tres niveles y conserva el total de 9200', async () => {
+    const files = new MemoryFiles();
+    const lines = [
+      { line_id: 'L1', part: 'Puerta delantera izquierda', level: 'medio', price_mxn: 3600 },
+      { line_id: 'L2', part: 'Puerta trasera izquierda', level: 'medio_leve', price_mxn: 2800 },
+      { line_id: 'L3', part: 'Estribo izquierdo', level: 'medio_leve', price_mxn: 2800 },
+    ] as const;
+    const body = visualCase('AF-000045', lines.map((line) => ({
+      line_id: line.line_id,
+      part: line.part,
+      price_mxn: line.price_mxn,
+    })));
+    files.seed('data/cases/AF-000045.json', body);
+    const actor = 'cd'.repeat(32);
+    const items = lines.map((line, index) => ({
+      annotation_id: `SV-00000${index + 1}`,
+      line_id: line.line_id,
+      zone_id: `af:${line.line_id}`,
+      level: line.level,
+      status: 'validated',
+      provenance: 'human_declaration',
+      scale_version: line.level === 'medio' ? 'severity-v2' : 'severity-v1',
+      authorization: 'authorized_intake',
+      actor_key: actor,
+      part: line.part,
+      treatment: 'repair_paint',
+      evidence_kind: 'photographs',
+      inference_method: null,
+      current: true,
+      supersedes: null,
+    }));
+    const index = JSON.stringify({
+      schema_version: '1.0.0',
+      scale_version: 'severity-v1',
+      subject_id: 'AF-000045',
+      items,
+    });
+    files.seed('data/annotations/severity/visual/AF-000045/index.json', index);
+    files.seed('data/annotations/severity/index.json', JSON.stringify({
+      schema_version: '1.0.0',
+      scale_version: 'severity-v1',
+      records: items.map((item) => ({ ...item, subject_id: 'AF-000045', subject_kind: 'visual_case' })),
+    }));
+    const detail = await readCalibrationCase(archiveOf(files), 'AF-000045');
+    expect(detail.quotedTotalMxn).toBe(9200);
+    expect(detail.lines.map((line) => [line.part, line.severityAnnotation?.level, line.severityAnnotation?.effectiveSeverityV2, line.severityAnnotation?.provenance, line.severityAnnotation?.authorization])).toEqual([
+      ['Puerta delantera izquierda', 'medio', 'medio', 'human_declaration', 'authorized_intake'],
+      ['Puerta trasera izquierda', 'medio_leve', 'leve', 'human_declaration', 'authorized_intake'],
+      ['Estribo izquierdo', 'medio_leve', 'leve', 'human_declaration', 'authorized_intake'],
+    ]);
+    expect(detail.lines[1].severityAnnotation?.scaleVersion).toBe('severity-v1');
+    expect(detail.lines[1].severityAnnotation?.normalization).toBe('severity-v2-projection');
+    expect(detail.lines[1].severityAnnotation?.status).toBe('validated');
+    const leve = await listCalibrationSeverity(archiveOf(files), { severity: 'leve' });
+    expect(leve.items.map((item) => item.part).sort()).toEqual(['Estribo izquierdo', 'Puerta trasera izquierda']);
+    expect(leve.items.every((item) => item.effectiveSeverityV2 === 'leve')).toBe(true);
+    const medio = await listCalibrationSeverity(archiveOf(files), { severity: 'medio' });
+    expect(medio.items.map((item) => item.part)).toEqual(['Puerta delantera izquierda']);
+    const again = await readCalibrationCase(archiveOf(files), 'AF-000045');
+    expect(again.quotedTotalMxn).toBe(9200);
+    expect(files.writes).toEqual([]);
+    expect(files.files.get('data/cases/AF-000045.json')?.content).toBe(body);
+    expect(files.files.get('data/annotations/severity/visual/AF-000045/index.json')?.content).toBe(index);
   });
 
   it('guarda los cinco niveles de una declaración humana y aprueba el ingreso en un acto', async () => {

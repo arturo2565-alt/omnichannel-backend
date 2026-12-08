@@ -82,6 +82,8 @@ export type SeverityNote = {
   annotationId: string;
   lineId: string;
   level: SeverityLevel | null;
+  /** Clasificación operativa de lectura. No sustituye el nivel guardado ni su aprobación. */
+  effectiveSeverityV2: SeverityOperationalLevel | null;
   normalizedLevel: SeverityOperationalLevel | null;
   normalization: typeof SEVERITY_NORMALIZATION | null;
   status: SeverityStatus;
@@ -508,6 +510,7 @@ export function presentSeverityIndex(content: string, subjectId: string): Severi
       annotationId: current.annotation_id,
       lineId: current.line_id,
       level: current.level,
+      effectiveSeverityV2: normalizeSeverityLevel(current.level),
       normalizedLevel: normalizeSeverityLevel(current.level),
       normalization: current.level ? SEVERITY_NORMALIZATION : null,
       status: current.status,
@@ -543,6 +546,7 @@ export function presentSeverityCatalog(content: string): Array<Omit<SeverityNote
         annotationId: note.annotation_id,
         lineId: note.line_id,
         level: note.level,
+        effectiveSeverityV2: normalizeSeverityLevel(note.level),
         normalizedLevel: normalizeSeverityLevel(note.level),
         normalization: note.level ? SEVERITY_NORMALIZATION : null,
         status: note.status,

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { evidenceByteTarget, evidenceIndexPath, evidenceReviewMatches, presentEvidenceItems } from './evidence-link';
-import { normalizeSeverityLevel, presentSeverityCatalog, presentSeverityIndex, severitySubjectPath, severityZoneForLine, SEVERITY_NORMALIZATION } from './severity-annotation';
+import { presentSeverityCatalog, presentSeverityIndex, severitySubjectPath, severityZoneForLine, SEVERITY_NORMALIZATION } from './severity-annotation';
 import { colorSubjectPath, presentColorIndex } from './color-annotation';
 import { paintScopeSubjectPath, presentPaintScope, type PaintScopeView } from './paint-scope-annotation';
 import { interventionSubjectPath, presentPartIntervention, type InterventionView } from './part-intervention';
@@ -344,8 +344,7 @@ export async function listCalibrationSeverity(
   const evidenceKind = query.evidence ?? '';
   if (treatment && !new Set([...TREATMENTS, 'repair', 'mount_and_paint']).has(treatment)) throw new CalibrationQueryError('invalid');
   const operationalSeverity = new Set(['leve', 'medio', 'fuerte']);
-  const historicalSeverity = new Set(['medio_leve', 'medio_fuerte']);
-  if (severity && severity !== 'unknown' && !operationalSeverity.has(severity) && !historicalSeverity.has(severity)) {
+  if (severity && severity !== 'unknown' && !operationalSeverity.has(severity)) {
     throw new CalibrationQueryError('invalid');
   }
   if (validation && !['proposed', 'validated', 'unknown'].includes(validation)) throw new CalibrationQueryError('invalid');
@@ -356,8 +355,7 @@ export async function listCalibrationSeverity(
     if (part && !item.part.toLowerCase().includes(part)) return false;
     if (treatment && item.treatment !== treatment) return false;
     if (severity === 'unknown' && item.level != null) return false;
-    if (historicalSeverity.has(severity) && item.level !== severity) return false;
-    if (operationalSeverity.has(severity) && normalizeSeverityLevel(item.level) !== severity) return false;
+    if (operationalSeverity.has(severity) && item.effectiveSeverityV2 !== severity) return false;
     if (validation && item.status !== validation) return false;
     if (evidenceKind && item.evidenceKind !== evidenceKind) return false;
     return true;
@@ -371,6 +369,7 @@ export async function listCalibrationSeverity(
       part: item.part,
       treatment: item.treatment,
       level: item.level,
+      effectiveSeverityV2: item.effectiveSeverityV2,
       normalizedLevel: item.normalizedLevel,
       normalization: item.level ? SEVERITY_NORMALIZATION : null,
       status: item.status,
