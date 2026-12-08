@@ -58,6 +58,13 @@ describe('clase de pintura', () => {
     expect(classifyPaintColor('blanco', null)).toMatchObject({ baseColor: 'WHITE', paintSystem: null });
     expect(classifyPaintColor('gris oxford', null).literalColor).toBe('gris oxford');
     expect(classifyPaintColor('gris oxford', null).baseColor).toBe('GRAY_SILVER');
+    expect(classifyPaintColor('bicapa', null).paintSystem).toBe('STANDARD');
+    expect(classifyPaintColor('pintura bicapa', null)).toMatchObject({ baseColor: null, paintSystem: 'STANDARD' });
+    expect(classifyPaintColor('sistema bicapa', null).paintSystem).toBe('STANDARD');
+    expect(classifyPaintColor('tricapa', null).paintSystem).toBe('PEARL_TRICOAT');
+    expect(classifyPaintColor('blanco perlado', null)).toMatchObject({ literalColor: 'blanco perlado', baseColor: 'WHITE', paintSystem: null });
+    expect(classifyPaintColor('blanco', 'perlado')).toMatchObject({ baseColor: 'WHITE', paintSystem: null });
+    expect(classifyPaintColor('negro', 'satinado')).toMatchObject({ baseColor: 'BLACK', paintSystem: 'SPECIAL_MATTE' });
   });
 
   it('lee la frase humana y deja ambiguo un par que no es único', () => {
@@ -70,6 +77,12 @@ describe('clase de pintura', () => {
     expect(interpretColorStatement('Rojo metálico')).toMatchObject({ exteriorColor: 'Rojo', finish: 'metálico' });
     expect(interpretColorStatement('Negro mate')).toMatchObject({ exteriorColor: 'Negro', finish: 'mate' });
     expect(interpretColorStatement('Blanco')).toMatchObject({ exteriorColor: 'Blanco', finish: null });
+    expect(interpretColorStatement('bicapa')).toMatchObject({ exteriorColor: null, finish: 'bicapa', finishProvenance: 'human_declaration' });
+    expect(interpretColorStatement('pintura bicapa')).toMatchObject({ finish: 'bicapa' });
+    expect(interpretColorStatement('sistema bicapa')).toMatchObject({ finish: 'bicapa' });
+    expect(interpretColorStatement('tricapa')).toMatchObject({ finish: 'tricapa' });
+    expect(interpretColorStatement('blanco perlado')).toMatchObject({ exteriorColor: 'blanco', finish: 'perlado' });
+    expect(interpretColorStatement('Rojo metálico y acabado tricapa')).toMatchObject({ exteriorColor: 'Rojo', finish: null });
     expect(explicitPaintPair('Puerta rojo y fascia azul')).toBeNull();
   });
 

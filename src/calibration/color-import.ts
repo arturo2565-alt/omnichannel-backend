@@ -4,7 +4,7 @@ import {
   type ColorFiles,
   type ColorReading,
 } from './color-annotation';
-import { explicitPaintPair, paintSystemOfFinish } from './paint-class';
+import { explicitFinishToken, explicitPaintPair, paintSystemOfFinish } from './paint-class';
 
 /**
  * El color es opcional. Si el expediente ya quedó guardado y la anotación
@@ -29,7 +29,7 @@ const EXPLICIT = /en color\s+([0-9A-Za-zÁÉÍÓÚÜÑáéíóúüñ-]+)/giu;
 const EXTERIOR_LABEL = /color exterior\s*:?\s+([0-9A-Za-zÁÉÍÓÚÜÑáéíóúüñ-]+)/giu;
 const REQUESTED_LABEL = /color solicitado\s*:?\s+([0-9A-Za-zÁÉÍÓÚÜÑáéíóúüñ-]+)/giu;
 const CODE = /(?:c[oó]digo(?:\s+de\s+pintura)?|clave)\s+([A-Za-z0-9]{2,12})/giu;
-const FINISH = /(?:acabado|terminado)\s+(mate|brillante|perlado|met[aá]lico|metalizado|s[oó]lido|tricapa|bicapa)/giu;
+const FINISH = /(?:acabado|terminado)\s+(mate|satinado|brillante|perlado|met[aá]lico|metalizado|s[oó]lido|tricapa|bicapa)/giu;
 
 export type ColorImportReport = {
   status: 'recorded' | 'already_recorded' | 'retained' | 'conflict' | 'pending' | 'rejected';
@@ -94,11 +94,12 @@ export function interpretColorStatement(value: string, options?: { paintRequest?
   if (currents.length === 0 && pairedColor && isColor(pairedColor.color) && knownChanges.length === 0 && knownBaths.length === 0 && knownVisuals.length === 0) {
     currents.push(pairedColor.color);
   }
+  const phraseFinish = explicitFinishToken(text);
   const accounted = new Set([...knownChanges.flat(), ...knownBaths, ...knownVisuals, ...knownOriginals, ...currents, exteriorLabel, requestedLabel].filter((token): token is string => Boolean(token)).map(fold));
   if ((text.match(TOKEN) ?? []).some((token) => isColor(token) && !accounted.has(fold(token)))) ambiguous = true;
   const labeledChange = Boolean(exteriorLabel && requestedLabel && fold(exteriorLabel) !== fold(requestedLabel));
   const known = knownChanges.length + currents.length + knownBaths.length + knownVisuals.length + knownOriginals.length + (labeledChange ? 2 : 0) + (requestedLabel && !labeledChange ? 1 : 0);
-  if (ambiguous || (mentionsColor(text) && known === 0)) return unknownReading();
+  if (ambiguous || (mentionsColor(text) && known === 0 && !phraseFinish)) return unknownReading();
   if (exteriorLabel && requestedLabel && fold(exteriorLabel) !== fold(requestedLabel)) {
     return compose(exteriorLabel, 'human_declaration', requestedLabel, knownOriginals[0] ?? null, text);
   }
@@ -124,6 +125,7 @@ export function interpretColorStatement(value: string, options?: { paintRequest?
   }
   if (knownVisuals.length === 1) return compose(knownVisuals[0], 'visual_inference', null, null, text);
   if (requestedLabel) return compose(null, 'unknown', requestedLabel, knownOriginals[0] ?? null, text);
+  if (phraseFinish) return compose(null, 'unknown', null, null, text);
   return null;
 }
 
@@ -279,9 +281,10 @@ function compose(
   const labeledFinish = single(FINISH, text);
   const paired = explicitPaintPair(text);
   const trailing = paired && exterior && fold(paired.color) === fold(exterior) ? paired.finish : null;
-  const finish = labeledFinish && trailing && paintSystemOfFinish(labeledFinish) !== paintSystemOfFinish(trailing)
-    ? null
-    : labeledFinish ?? trailing;
+  const phrase = explicitFinishToken(text);
+  const present = [labeledFinish, trailing, phrase].filter((item): item is string => Boolean(item));
+  const systems = new Set(present.map((item) => paintSystemOfFinish(item)));
+  const finish = systems.size > 1 ? null : present[0] ?? null;
   const paintCode = single(CODE, text);
   return {
     exteriorColor: exterior,

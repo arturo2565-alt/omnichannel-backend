@@ -25,6 +25,16 @@ const BASE_WORDS: Record<Exclude<BaseColor, 'OTHER'>, string[]> = {
 };
 const OTHER_WORDS = ['naranja', 'cafe', 'beige', 'dorado', 'cobre', 'bronce', 'arena'];
 const STANDARD_FINISH = new Set(['metalico', 'metalizado', 'solido', 'brillante', 'bicapa']);
+const FINISH_WORDS = new Set([...STANDARD_FINISH, 'mate', 'satinado', 'tricapa', 'perlado']);
+const SYSTEM_PHRASES: Array<{ token: string; system: PaintSystem; pattern: RegExp }> = [
+  { token: 'tricapa', system: 'PEARL_TRICOAT', pattern: /(?:\btri[\s-]?capa\b|\bpearl[\s-]?tricoat\b)/iu },
+  { token: 'satinado', system: 'SPECIAL_MATTE', pattern: /\bsatinado\b/iu },
+  { token: 'mate', system: 'SPECIAL_MATTE', pattern: /\bmate\b/iu },
+  { token: 'bicapa', system: 'STANDARD', pattern: /\bbicapa\b/iu },
+  { token: 'metálico', system: 'STANDARD', pattern: /\bmet[aá]lico\b|\bmetalizado\b/iu },
+  { token: 'sólido', system: 'STANDARD', pattern: /\bs[oó]lido\b/iu },
+  { token: 'brillante', system: 'STANDARD', pattern: /\bbrillante\b/iu },
+];
 
 export type PaintClass = {
   literalColor: string | null;
@@ -41,10 +51,12 @@ export type OemColorGuess = {
 
 export function classifyPaintColor(literal: string | null, finish: string | null): PaintClass {
   const text = literal?.trim() || null;
+  const fromFinish = paintSystemOfFinish(finish);
+  const fromLiteral = explicitPaintSystem(text);
   return {
     literalColor: text,
     baseColor: baseColorOfLiteral(text),
-    paintSystem: paintSystemOfFinish(finish),
+    paintSystem: fromFinish && fromLiteral && fromFinish !== fromLiteral ? null : fromFinish ?? fromLiteral,
   };
 }
 
@@ -61,10 +73,24 @@ export function baseColorOfLiteral(literal: string | null): BaseColor | null {
 export function paintSystemOfFinish(finish: string | null): PaintSystem | null {
   const token = fold(finish ?? '');
   if (!token) return null;
-  if (token === 'mate') return 'SPECIAL_MATTE';
-  if (token === 'tricapa' || token === 'perlado') return 'PEARL_TRICOAT';
+  if (token === 'mate' || token === 'satinado') return 'SPECIAL_MATTE';
+  if (token === 'tricapa') return 'PEARL_TRICOAT';
   if (STANDARD_FINISH.has(token)) return 'STANDARD';
   return null;
+}
+
+/** El perlado se conserva como acabado escrito. No autoriza tricapa por sí solo. */
+export function explicitPaintSystem(text: string | null): PaintSystem | null {
+  const found = systemPhrases(text);
+  const systems = new Set(found.map((item) => item.system));
+  if (systems.size !== 1) return null;
+  return [...systems][0];
+}
+
+export function explicitFinishToken(text: string | null): string | null {
+  const found = systemPhrases(text);
+  if (found.length !== 1) return null;
+  return found[0].token;
 }
 
 export function finishTokenForSystem(system: PaintSystem | null): string | null {
@@ -81,8 +107,7 @@ export function explicitPaintPair(text: string): { color: string; finish: string
     for (let index = 0; index < tokens.length; index += 1) {
       if (!baseColorOfLiteral(tokens[index])) continue;
       const next = tokens[index + 1] ?? '';
-      const system = paintSystemOfFinish(next);
-      pairs.push({ color: tokens[index], finish: system ? next : null });
+      pairs.push({ color: tokens[index], finish: FINISH_WORDS.has(fold(next)) ? next : null });
     }
   }
   const unique = new Map<string, { color: string; finish: string | null }>();
@@ -167,6 +192,11 @@ function authorizedAmount(line: PaintMoneyLine): number | null {
   const amount = line.quotedMxn ?? line.priceMxn;
   if (validation !== 'human_confirmed' || typeof amount !== 'number' || !Number.isInteger(amount) || amount < 1) return null;
   return amount;
+}
+
+function systemPhrases(text: string | null): Array<{ token: string; system: PaintSystem }> {
+  const source = text ?? '';
+  return SYSTEM_PHRASES.filter((phrase) => phrase.pattern.test(source)).map((phrase) => ({ token: phrase.token, system: phrase.system }));
 }
 
 function fold(value: string): string {

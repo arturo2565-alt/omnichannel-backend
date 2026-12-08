@@ -29,7 +29,7 @@ const CONFIRM_KEYS = new Set(['subjectId', 'exteriorColor', 'requestedColor', 'f
 const BASES = new Set(['WHITE', 'BLACK', 'GRAY_SILVER', 'RED', 'BLUE', 'GREEN_YELLOW', 'OTHER']);
 const SYSTEMS = new Set(['STANDARD', 'PEARL_TRICOAT', 'SPECIAL_MATTE']);
 const CLIENT_AUTHORITY = ['validated', 'operatorRole', 'operator_role', 'humanValidated', 'email', 'name', 'role', 'price'];
-const FINISH = /^(?:mate|brillante|perlado|metálico|metalico|metalizado|sólido|solido|tricapa|bicapa)$/iu;
+const FINISH = /^(?:mate|satinado|brillante|perlado|metálico|metalico|metalizado|sólido|solido|tricapa|bicapa)$/iu;
 const CODE = /^[A-Za-z0-9]{2,12}$/;
 const COLOR = /^[\p{L}\p{N}][\p{L}\p{N} .'-]{0,39}$/u;
 
