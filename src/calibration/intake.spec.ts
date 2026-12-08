@@ -16,6 +16,7 @@ import { prepareHumanIntake, registerHumanIntake } from './intake-session';
 import { importPartIntervention, presentPartIntervention, type InterventionFiles } from './part-intervention';
 import { IntakeController, parseBody } from './intake.module';
 import { SeverityError, assertSeverityRead, assertSeverityWrite, type SeverityFiles } from './severity-annotation';
+import { InternalDamageError, assertInternalDamageWrite, type InternalDamageFiles } from './internal-damage';
 import { memoryGithub } from '../../test/calibration-memory-github';
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -249,6 +250,77 @@ describe('CAL-033 ingreso humano', () => {
     }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' });
     expect(again.disposition).toBe('ya_existe');
     expect(again.recordId).toBe(recorded.recordId);
+  });
+
+  it('guarda la advertencia humana sin cambiar el precio ni el expediente histórico', async () => {
+    const route = routed();
+    const env = stagingEnv();
+    const text = `${QUOTE}\nFascia delantera con posibles daños internos.`;
+    const photos = photosOf([minimalDecodablePng([180, 20, 30])]);
+    const prepared = await prepareHumanIntake(env, owner, { text, photos });
+    expect(prepared.internalDamage).toEqual([
+      { scope: 'part', part: 'Fascia delantera', provenance: 'human_declaration' },
+    ]);
+    expect(prepared.lines.map((line) => line.priceMxn)).toEqual([3800, 3000]);
+    expect(prepared.totalMxn).toBe(6800);
+    const before = route.github.files.get('data/cases/AF-000001.json')?.text;
+    const files: InternalDamageFiles = {
+      async read(path) {
+        const file = route.github.files.get(path);
+        return file ? { content: file.text, sha: file.sha } : null;
+      },
+      async write(path, content, sha) {
+        assertInternalDamageWrite(path);
+        const current = route.github.files.get(path);
+        if ((sha == null) !== (current == null) || (sha != null && current?.sha !== sha)) throw new InternalDamageError('conflict');
+        route.github.files.set(path, { text: content, sha: `damage-${route.github.files.size + 1}` });
+        return `damage-${route.github.files.size}`;
+      },
+    };
+    const recorded = await registerHumanIntake(env, owner, {
+      text,
+      photos,
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+      internalDamage: { reviewed: true, registered: true },
+    }, {
+      transport: route.transport,
+      photos: route.photos,
+      severityFiles: route.severityFiles,
+      internalDamageFiles: files,
+      clock: () => '2026-12-04T16:00:00.000Z',
+    });
+    expect(recorded.disposition).toBe('registrado');
+    const annotation = route.github.files.get(`data/annotations/internal-damage/visual/${recorded.recordId}/index.json`)?.text ?? '';
+    expect(annotation).toContain('"scope": "part"');
+    expect(annotation).toContain('"part": "Fascia delantera"');
+    expect(annotation).toContain('"provenance": "human_declaration"');
+    expect(annotation).toContain('"authorization": "authorized_intake"');
+    expect(annotation).not.toContain('price_mxn');
+    const created = [...route.github.files.entries()].find(([path]) => path === `data/cases/${recorded.recordId}.json`)?.[1].text ?? '';
+    expect(created).toContain('"price_mxn": 3800');
+    expect(created).toContain('"price_mxn": 3000');
+    expect(created).not.toContain('internal-damage');
+    expect(route.github.files.get('data/cases/AF-000001.json')?.text).toBe(before);
+    const declinedText = `${QUOTE}\nPosibles daños internos.`;
+    const declinedPhotos = photosOf([minimalDecodablePng([20, 40, 180])]);
+    const declined = await prepareHumanIntake(env, owner, { text: declinedText, photos: declinedPhotos });
+    const declinedRecord = await registerHumanIntake(env, owner, {
+      text: declinedText,
+      photos: declinedPhotos,
+      reviewToken: declined.reviewToken,
+      intakeReviewed: true,
+      internalDamage: { reviewed: true, registered: false },
+    }, {
+      transport: route.transport,
+      photos: route.photos,
+      severityFiles: route.severityFiles,
+      internalDamageFiles: files,
+      clock: () => '2026-12-04T16:00:00.000Z',
+    });
+    const declinedNote = route.github.files.get(`data/annotations/internal-damage/visual/${declinedRecord.recordId}/index.json`)?.text ?? '';
+    expect(declinedNote).toContain('"registered": false');
+    expect(declinedNote).not.toContain('Sin daños internos');
   });
 
   it('registra una reparación textual y un baño sin fotografías', async () => {

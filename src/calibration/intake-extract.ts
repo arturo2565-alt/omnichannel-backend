@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { detectInternalDamage, type InternalDamageFinding } from './internal-damage';
 import { classifyPaintScope, unknownPaintScope, type PaintScopeReading } from './paint-scope';
 import { interpretColorStatement } from './color-import';
 import { AGENT_INTAKE_ORIGIN, HUMAN_INTAKE_ORIGIN, isAgentIntake } from './intake-origin';
@@ -170,6 +171,7 @@ export type IntakeDraft = {
   };
   lines: IntakeLine[];
   zones: IntakeZone[];
+  internalDamage: InternalDamageFinding[];
   totalMxn: number | null;
   conditions: string[];
   service: IntakeService | null;
@@ -254,6 +256,7 @@ export function extractHumanIntake(text: string, photoCount: number, photoMark: 
     colors: colors.colors,
     lines: lines.filter((line): line is IntakeLine => line.treatment != null && line.priceMxn != null),
     zones: intervention.zones,
+    internalDamage: [],
     totalMxn,
     conditions,
     service,
@@ -263,6 +266,7 @@ export function extractHumanIntake(text: string, photoCount: number, photoMark: 
     sourceKey: sourceKey(body, photoMark),
   };
   if (channel === 'ambiguous') draft.gaps = unique([...draft.gaps, 'canal_ambiguo']);
+  draft.internalDamage = detectInternalDamage(body, draft.lines.map((line) => line.part));
   return draft;
 }
 
@@ -1270,6 +1274,7 @@ function emptyDraft(photoMark: string, gaps: string[]): IntakeDraft {
     colors: { exterior: null, exteriorSource: null, requested: null },
     lines: [],
     zones: [],
+    internalDamage: [],
     totalMxn: null,
     conditions: [],
     service: null,

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { evidenceByteTarget, evidenceIndexPath, evidenceReviewMatches, presentEvidenceItems } from './evidence-link';
 import { presentSeverityCatalog, presentSeverityIndex, severitySubjectPath, severityZoneForLine, SEVERITY_NORMALIZATION } from './severity-annotation';
+import { internalDamageSubjectPath, presentInternalDamage, unspecifiedInternalDamage } from './internal-damage';
 import { colorSubjectPath, presentColorIndex } from './color-annotation';
 import { paintScopeSubjectPath, presentPaintScope, type PaintScopeView } from './paint-scope-annotation';
 import { interventionSubjectPath, presentPartIntervention, type InterventionView } from './part-intervention';
@@ -95,7 +96,9 @@ export function calibrationPathAllowed(path: string): boolean {
     || /^data\/annotations\/color\/commercial\/CQ-\d{6}\/index\.json$/.test(path)
     || /^data\/annotations\/paint-scope\/commercial\/CQ-\d{6}\/index\.json$/.test(path)
     || /^data\/annotations\/intervention\/visual\/AF-\d{6}\/index\.json$/.test(path)
-    || /^data\/annotations\/intervention\/repairs\/RQ-\d{6}\/index\.json$/.test(path);
+    || /^data\/annotations\/intervention\/repairs\/RQ-\d{6}\/index\.json$/.test(path)
+    || /^data\/annotations\/internal-damage\/visual\/AF-\d{6}\/index\.json$/.test(path)
+    || /^data\/annotations\/internal-damage\/repairs\/RQ-\d{6}\/index\.json$/.test(path);
 }
 
 export async function readCalibrationSummary(archive: CalibrationArchive) {
@@ -154,7 +157,7 @@ export async function readCalibrationCase(archive: CalibrationArchive, caseId: s
   if (!CASE_ID.test(caseId)) throw new CalibrationQueryError('invalid');
   const record = await readCaseRecord(archive, caseId);
   if (!record) throw new CalibrationQueryError('missing');
-  return withoutRecordedAt(await withIntervention(archive, await withColorAnnotation(archive, await withLineSeverity(archive, record, caseId), caseId), caseId));
+  return withoutRecordedAt(await withInternalDamage(archive, await withIntervention(archive, await withColorAnnotation(archive, await withLineSeverity(archive, record, caseId), caseId), caseId), caseId));
 }
 
 export async function listCalibrationOpportunities(archive: CalibrationArchive, query: QueryList) {
@@ -325,7 +328,7 @@ export async function readCalibrationRepair(archive: CalibrationArchive, quoteId
   return {
     ...detail,
     revisions: await Promise.all(detail.revisions.map(async (revision) => (
-      withoutRecordedAt(await withIntervention(archive, await withColorAnnotation(archive, await withLineSeverity(archive, revision, revision.id), revision.id), revision.id))
+      withoutRecordedAt(await withInternalDamage(archive, await withIntervention(archive, await withColorAnnotation(archive, await withLineSeverity(archive, revision, revision.id), revision.id), revision.id), revision.id))
     ))),
   };
 }
@@ -491,6 +494,16 @@ async function withIntervention<T>(archive: CalibrationArchive, record: T, subje
     intervention = null;
   }
   return { ...record, intervention };
+}
+
+async function withInternalDamage<T>(archive: CalibrationArchive, record: T, subjectId: string): Promise<T & { internalDamage: ReturnType<typeof presentInternalDamage> }> {
+  if (!subjectId.startsWith('AF-') && !subjectId.startsWith('RQ-')) return { ...record, internalDamage: unspecifiedInternalDamage() };
+  try {
+    const text = await readText(archive, internalDamageSubjectPath(subjectId));
+    return { ...record, internalDamage: presentInternalDamage(text, subjectId) };
+  } catch {
+    return { ...record, internalDamage: unspecifiedInternalDamage() };
+  }
 }
 
 async function withColorAnnotation<T>(archive: CalibrationArchive, record: T, subjectId: string): Promise<T & { colorAnnotation: ReturnType<typeof presentColorIndex>[number] | null }> {

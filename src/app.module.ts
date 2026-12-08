@@ -15,6 +15,7 @@ import { SeverityReviewModule } from './calibration/severity-review.module';
 import { ColorReviewModule } from './calibration/color-review.module';
 import { PaintScopeReviewModule } from './calibration/paint-scope-review.module';
 import { IntakeModule } from './calibration/intake.module';
+import { InternalDamageReviewModule } from './calibration/internal-damage-review.module';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { DebugController } from './sentry/debug.controller';
@@ -81,6 +82,7 @@ assertRemoteSynchronizeAllowed(
     ColorReviewModule,
     PaintScopeReviewModule,
     IntakeModule,
+    InternalDamageReviewModule,
   ],
   controllers: [AppController, DebugController],
   providers: [AppService],
