@@ -630,9 +630,9 @@ describe('CAL-036 cotización de WhatsApp', () => {
     expect(draft.lines.map((line) => [line.part, line.treatment, line.severity, line.severitySource, line.priceMxn])).toEqual([
       ['Fascia trasera', 'repair_paint', 'medio', 'human_declaration', 4000],
       ['Salpicadera trasera derecha', 'repair_paint', 'medio', 'human_declaration', 3600],
-      ['Puerta trasera derecha', 'repair_paint', null, null, 4400],
-      ['Puerta trasera izquierda', 'repair_paint', null, null, 4400],
-      ['Ambos rines traseros', 'paint', null, null, 3900],
+      ['Puerta trasera derecha', 'repair_paint', 'medio_fuerte', 'human_declaration', 4400],
+      ['Puerta trasera izquierda', 'repair_paint', 'medio_fuerte', 'human_declaration', 4400],
+      ['Ambos rines traseros', 'paint', 'medio_leve', 'human_declaration', 3900],
     ]);
     expect(draft.lines.map((line) => line.scope)).toEqual([null, null, null, null, 'Restauración y pintura']);
     expect(draft.totalMxn).toBe(20300);
@@ -656,11 +656,7 @@ describe('CAL-036 cotización de WhatsApp', () => {
     expect(prepared.photoCount).toBe(2);
     expect(prepared.totalMxn).toBe(20300);
     expect(prepared.lines).toHaveLength(5);
-    expect(prepared.notes).toEqual([
-      'La severidad escrita de Puerta trasera derecha no es leve, medio ni fuerte. Queda sin clasificación.',
-      'La severidad escrita de Puerta trasera izquierda no es leve, medio ni fuerte. Queda sin clasificación.',
-      'La severidad escrita de Ambos rines traseros no es leve, medio ni fuerte. Queda sin clasificación.',
-    ]);
+    expect(prepared.notes).toEqual([]);
     const route = routed();
     const saved = await registerHumanIntake(env, owner, {
       text: PASSAT,
@@ -685,9 +681,13 @@ describe('CAL-036 cotización de WhatsApp', () => {
     expect(stored.line_items.filter((item: { price_mxn: number }) => item.price_mxn === 3900)).toHaveLength(1);
     const notes = [...route.github.files.values()].map((file) => file.text).join('\n');
     expect(notes).toContain('"level": "medio"');
-    expect(notes).toContain('"scale_version": "severity-v2"');
-    expect(notes).not.toContain('"level": "medio_fuerte"');
-    expect(notes).not.toContain('"level": "medio_leve"');
+    expect(notes).toContain('"level": "medio_fuerte"');
+    expect(notes).toContain('"level": "medio_leve"');
+    const scales = [...route.github.files.entries()]
+      .filter(([path]) => /\/SV-\d+\.json$/.test(path))
+      .map(([, file]) => JSON.parse(file.text) as { level: string; scale_version: string; provenance: string });
+    expect(scales.filter((item) => item.level === 'medio').every((item) => item.scale_version === 'severity-v2' && item.provenance === 'human_declaration')).toBe(true);
+    expect(scales.filter((item) => item.level === 'medio_leve' || item.level === 'medio_fuerte').every((item) => item.scale_version === 'severity-v1' && item.provenance === 'human_declaration')).toBe(true);
     expect(notes).toContain('"provenance": "human_declaration"');
     expect(notes).not.toContain('AF-000024');
   });
@@ -864,8 +864,8 @@ describe('CAL-038 piezas fuera de catálogo', () => {
       ['marco de puerta izquierda', 'paint', 'leve', 1800, 'pending'],
       ['soporte de fascia', 'replace', null, 900, 'pending'],
       ['moldura lateral delantera', 'mount_and_paint', 'fuerte', 1500, 'pending'],
-      ['costado de batea', 'paint', null, 2200, 'pending'],
-      ['ambos rines traseros', 'paint', null, 3900, 'canonical'],
+      ['costado de batea', 'paint', 'medio_fuerte', 2200, 'pending'],
+      ['ambos rines traseros', 'paint', 'medio_leve', 3900, 'canonical'],
     ]);
     expect(mixed.lines.find((line) => line.part === 'ambos rines traseros')?.scope).toBe('Restauración y pintura');
     expect(mixed.totalMxn).toBe(14100);
@@ -1050,9 +1050,7 @@ describe('CAL-042 refacción y viabilidad', () => {
     expect(mount.severity).toBe('fuerte');
     expect(mount.severityRole).toBe('original_zone');
     expect(mount.severitySource).toBe('human_declaration');
-    expect(draft.lines[2]).toMatchObject({ severity: null, zoneViability: 'unknown', charge: 'work', priceMxn: 4500 });
-    expect(draft.notes.join('\n')).toContain('puerta delantera derecha');
-    expect(draft.notes.join('\n')).toContain('no es leve, medio ni fuerte');
+    expect(draft.lines[2]).toMatchObject({ severity: 'medio_fuerte', severitySource: 'human_declaration', zoneViability: 'unknown', charge: 'work', priceMxn: 4500 });
     expect(draft.lines[3]).toMatchObject({ severity: 'fuerte', zoneViability: 'unknown', charge: 'work' });
     expect(draft.zones).toEqual([
       expect.objectContaining({ part: 'puerta trasera derecha', viability: 'non_repairable', originalSeverity: 'fuerte', authorizedTreatment: 'replace' }),

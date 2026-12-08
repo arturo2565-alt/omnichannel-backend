@@ -5,8 +5,9 @@ import { clearCalibrationReadCache } from './calibration-read-cache';
 
 /**
  * Anotación de severidad por pieza. No reescribe el expediente ni el precio.
- * severity-v2 clasifica lo nuevo en leve, medio y fuerte.
- * severity-v1 sigue siendo la escala de las declaraciones ya guardadas.
+ * severity-v2 clasifica leve, medio y fuerte.
+ * Una declaración humana que dice medio-leve o medio-fuerte se guarda en severity-v1,
+ * aunque la cotización se importe ahora. La fecha no elige la escala.
  * Una propuesta de IA no queda validada. La validación solo sale de la
  * sesión autenticada del propietario.
  */
@@ -192,7 +193,7 @@ export async function recordDeclaredSeverity(
   request: { subjectId: string; lineId: string; level: SeverityLevel },
 ): Promise<{ status: 'recorded' | 'already_recorded' | 'retained'; annotationId: string }> {
   rejectClientFields(request, DECLARATION_FIELDS);
-  if (!SUBJECT_ID.test(request.subjectId) || !LINE_ID.test(request.lineId) || !isOperationalLevel(request.level)) {
+  if (!SUBJECT_ID.test(request.subjectId) || !LINE_ID.test(request.lineId) || !isLevel(request.level)) {
     throw new SeverityError('invalid');
   }
   const stored = await storeObservation(files, request.subjectId, request.lineId, {
@@ -236,7 +237,8 @@ export async function importSeverityProposal(
   }
   if (assessment === 'insufficient_evidence' && request.level != null) throw new SeverityError('rejected');
   const level = assessment === 'insufficient_evidence' ? null : request.level ?? null;
-  if (assessment !== 'insufficient_evidence' && !isOperationalLevel(level)) throw new SeverityError('invalid');
+  if (assessment === 'visual_inference' && !isOperationalLevel(level)) throw new SeverityError('invalid');
+  if (assessment === 'human_declaration' && !isLevel(level)) throw new SeverityError('invalid');
   const stored = await storeObservation(files, request.subjectId, request.lineId, {
     level,
     status: assessment === 'insufficient_evidence' ? 'unknown' : 'proposed',

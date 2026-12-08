@@ -8,11 +8,12 @@ import type { SeverityRequest } from './severity-import';
  */
 
 const LEVELS: Array<{ level: SeverityLevel; pattern: RegExp }> = [
+  { level: 'medio_leve', pattern: /dano medio[\s-]+leve/g },
+  { level: 'medio_fuerte', pattern: /dano medio[\s-]+fuerte/g },
   { level: 'leve', pattern: /dano leve/g },
   { level: 'fuerte', pattern: /dano fuerte/g },
   { level: 'medio', pattern: /dano medio(?![\s-]+(?:leve|fuerte))/g },
 ];
-const RETIRED_LEVEL = /dano medio[\s-]+(?:leve|fuerte)/;
 
 const DISCREPANCY = 'Posible discrepancia visual: la fotografía parece mostrar el lado contrario de la pieza declarada. Procedencia: visual_inference. No es un hecho confirmado.';
 const CLARIFICATION = 'La severidad escrita no es un nivel explícito de severity-v2 y queda sin clasificación.';
@@ -151,9 +152,7 @@ function clauses(statement: string): string[] {
 }
 
 function clauseLevels(clause: string): { levels: SeverityLevel[]; ambiguous: boolean } {
-  const folded = fold(clause);
-  if (RETIRED_LEVEL.test(folded)) return { levels: [], ambiguous: true };
-  const reading = explicitLevels(folded);
+  const reading = explicitLevels(fold(clause));
   if (reading.leftover || reading.levels.length > 1) return { levels: [], ambiguous: true };
   if (reading.levels.length === 1) return { levels: reading.levels, ambiguous: false };
   if (/\bdano\b/.test(fold(clause))) return { levels: [], ambiguous: true };

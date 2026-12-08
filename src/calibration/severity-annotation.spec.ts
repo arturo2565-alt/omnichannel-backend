@@ -840,4 +840,89 @@ describe('severidad severity-v1', () => {
     })).rejects.toMatchObject({ code: 'invalid' });
     expect(files.files.get('data/commercial/quotes/CQ-000006.json')?.content).toBe(commercial);
   });
+
+  it('guarda los cinco niveles de una declaración humana y aprueba el ingreso en un acto', async () => {
+    const files = new MemoryFiles();
+    const levels = ['leve', 'medio_leve', 'medio', 'medio_fuerte', 'fuerte'] as const;
+    const prices = [1000, 1100, 1200, 1300, 1400];
+    const body = visualCase('AF-000050', levels.map((level, index) => ({
+      line_id: `L${index + 1}`,
+      part: `Pieza ${index + 1}`,
+      price_mxn: prices[index],
+    })));
+    files.seed('data/cases/AF-000050.json', body);
+    const saved = [];
+    for (const [index, level] of levels.entries()) {
+      saved.push(await recordDeclaredSeverity(files, {
+        subjectId: 'AF-000050',
+        lineId: `L${index + 1}`,
+        level,
+      }));
+      expect(await recordDeclaredSeverity(files, {
+        subjectId: 'AF-000050',
+        lineId: `L${index + 1}`,
+        level,
+      })).toMatchObject({ status: 'already_recorded', annotationId: saved[index].annotationId });
+    }
+    const proposed = await readCalibrationCase(archiveOf(files), 'AF-000050');
+    expect(proposed.lines.map((line) => line.priceMxn)).toEqual(prices);
+    expect(proposed.lines.map((line) => [
+      line.severityAnnotation?.level,
+      line.severityAnnotation?.scaleVersion,
+      line.severityAnnotation?.normalizedLevel,
+      line.severityAnnotation?.provenance,
+      line.severityAnnotation?.status,
+    ])).toEqual([
+      ['leve', 'severity-v2', 'leve', 'human_declaration', 'proposed'],
+      ['medio_leve', 'severity-v1', 'leve', 'human_declaration', 'proposed'],
+      ['medio', 'severity-v2', 'medio', 'human_declaration', 'proposed'],
+      ['medio_fuerte', 'severity-v1', 'fuerte', 'human_declaration', 'proposed'],
+      ['fuerte', 'severity-v2', 'fuerte', 'human_declaration', 'proposed'],
+    ]);
+    const approved = await approveIntakeSummary(files, openEnv, owner, {
+      subjectId: 'AF-000050',
+      summaryReviewed: true,
+      items: saved.map((item, index) => ({
+        lineId: `L${index + 1}`,
+        annotationId: item.annotationId,
+        level: levels[index],
+      })),
+    });
+    expect(approved.complete).toBe(true);
+    expect(approved.approved).toHaveLength(5);
+    const after = await readCalibrationCase(archiveOf(files), 'AF-000050');
+    expect(after.lines.map((line) => [
+      line.severityAnnotation?.level,
+      line.severityAnnotation?.scaleVersion,
+      line.severityAnnotation?.authorization,
+      line.severityAnnotation?.provenance,
+    ])).toEqual([
+      ['leve', 'severity-v2', 'authorized_intake', 'human_declaration'],
+      ['medio_leve', 'severity-v1', 'authorized_intake', 'human_declaration'],
+      ['medio', 'severity-v2', 'authorized_intake', 'human_declaration'],
+      ['medio_fuerte', 'severity-v1', 'authorized_intake', 'human_declaration'],
+      ['fuerte', 'severity-v2', 'authorized_intake', 'human_declaration'],
+    ]);
+    expect(after.lines.every((line) => line.severityAnnotation?.normalization === 'severity-v2-projection' && line.severityAnnotation?.status === 'validated')).toBe(true);
+    await expect(ingestSeverityAssessment(files, {
+      subjectId: 'AF-000050',
+      lineId: 'L2',
+      assessment: 'visual_inference',
+      level: 'medio',
+    })).resolves.toMatchObject({ status: 'retained' });
+    await expect(ingestSeverityAssessment(files, {
+      subjectId: 'AF-000050',
+      lineId: 'L2',
+      assessment: 'visual_inference',
+      level: 'medio_leve',
+    })).rejects.toMatchObject({ code: 'invalid' });
+    const kept = await readCalibrationCase(archiveOf(files), 'AF-000050');
+    expect(kept.lines[1].severityAnnotation).toMatchObject({
+      level: 'medio_leve',
+      provenance: 'human_declaration',
+      status: 'validated',
+      scaleVersion: 'severity-v1',
+    });
+    expect(files.files.get('data/cases/AF-000050.json')?.content).toBe(body);
+  });
 });

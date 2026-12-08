@@ -798,11 +798,11 @@ describe('CAL-027 human quote authority', () => {
     expect(stored).toContain('No es un hecho confirmado');
     expect(notes).toHaveLength(2);
     expect(notes.join('\n')).toContain('"provenance": "human_declaration"');
+    expect(notes.join('\n')).toContain('"level": "medio_leve"');
+    expect(notes.join('\n')).toContain('"scale_version": "severity-v1"');
     expect(notes.join('\n')).toContain('"level": "fuerte"');
-    expect(notes.join('\n')).toContain('"provenance": "visual_inference"');
-    expect(notes.join('\n')).toContain('"level": "leve"');
-    expect(notes.join('\n')).not.toContain('"level": "medio_leve"');
-    expect(stored).toContain('sin clasificación');
+    expect(notes.join('\n')).toContain('"scale_version": "severity-v2"');
+    expect(notes.join('\n')).not.toContain('"provenance": "visual_inference"');
     expect(notes.join('\n')).not.toContain('"status": "validated"');
     expect(deps.store.uploads).toHaveLength(2);
   });

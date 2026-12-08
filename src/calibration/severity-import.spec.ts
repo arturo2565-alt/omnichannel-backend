@@ -240,15 +240,28 @@ describe('CAL-021C severity on repair import', () => {
     expect(memory.files.get('data/repairs/quotes/RQ-000001.json')?.text).toBe(stored);
   });
 
-  it('rechaza medio-leve en una cotización nueva y conserva el importe', async () => {
+  it('guarda medio-leve humano en severity-v1 y rechaza esa escala en una inferencia', async () => {
     const { memory, run } = open();
-    const report = await run(quote('sintetico-escala-001', [
+    const input = quote('sintetico-escala-001', [
       labor('cofre', 'repair', 700, 'L01'),
-    ], 700, [{ lineId: 'L01', assessment: 'human_declaration', level: 'medio_leve' }]));
-    expect(report).toMatchObject({ result: 'ok', enriched: false });
-    expect(report.severity?.status).toBe('rejected');
-    expect(notes(memory.files)).toHaveLength(0);
+    ], 700, [{ lineId: 'L01', assessment: 'human_declaration', level: 'medio_leve' }]);
+    const report = await run(input);
+    expect(report).toMatchObject({ result: 'ok', enriched: true });
+    expect(report.severity?.status).toBe('recorded');
+    const saved = notes(memory.files)[0][1].text;
+    expect(saved).toContain('"level": "medio_leve"');
+    expect(saved).toContain('"scale_version": "severity-v1"');
+    expect(saved).toContain('"provenance": "human_declaration"');
+    expect(saved).not.toContain('"status": "validated"');
+    const again = await run(input);
+    expect(again.severity?.status).toBe('already_recorded');
+    expect(notes(memory.files)).toHaveLength(1);
     expect(memory.files.get('data/repairs/quotes/RQ-000001.json')?.text).toContain('"amount_mxn": 700');
+    const visual = await open().run(quote('sintetico-escala-002', [
+      labor('cofre', 'repair', 700, 'L01'),
+    ], 700, [{ lineId: 'L01', assessment: 'visual_inference', level: 'medio_leve' }]));
+    expect(visual.enriched).toBe(false);
+    expect(visual.severity?.status).toBe('rejected');
   });
 
   it('does not invent a level for a generic service or for missing evidence', async () => {
