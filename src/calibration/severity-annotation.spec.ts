@@ -10,7 +10,7 @@ import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface
 import { readCalibrationCase, listCalibrationSeverity, readCalibrationRepair } from './calibration-query';
 import type { CalibrationArchive } from './calibration-query';
 import {
-  SEVERITY_LEVELS,
+  SEVERITY_V2_LEVELS,
   SeverityError,
   SeverityGithub,
   assertSeverityWrite,
@@ -108,7 +108,7 @@ function repairQuote(id: string) {
 }
 
 describe('severidad severity-v1', () => {
-  it('registra los cinco niveles, desconocida y piezas distintas sin validar una propuesta', async () => {
+  it('registra los tres niveles nuevos, desconocida y piezas distintas sin validar una propuesta', async () => {
     const files = new MemoryFiles();
     const body = visualCase('AF-000010', [
       { line_id: 'L1', part: 'Cofre' },
@@ -119,7 +119,7 @@ describe('severidad severity-v1', () => {
       { line_id: 'L6', part: 'Espejo', treatment: 'uncertain' },
     ]);
     files.seed('data/cases/AF-000010.json', body);
-    for (const [index, level] of SEVERITY_LEVELS.entries()) {
+    for (const [index, level] of SEVERITY_V2_LEVELS.entries()) {
       const saved = await ingestSeverityAssessment(files, {
         subjectId: 'AF-000010',
         lineId: `L${index + 1}`,
@@ -140,7 +140,9 @@ describe('severidad severity-v1', () => {
       assessment: 'insufficient_evidence',
     });
     const listed = await listCalibrationSeverity(archiveOf(files), {});
-    expect(listed.items.map((item) => item.level)).toEqual([...SEVERITY_LEVELS, null]);
+    expect(listed.items.map((item) => item.level)).toEqual([...SEVERITY_V2_LEVELS, null]);
+    expect(listed.items.filter((item) => item.level).every((item) => item.scaleVersion === 'severity-v2')).toBe(true);
+    expect(listed.items.filter((item) => item.level).every((item) => item.normalization === 'severity-v2-projection' && item.status !== 'validated')).toBe(true);
     expect(listed.items.every((item) => item.status !== 'validated')).toBe(true);
     expect(listed.items.find((item) => item.lineId === 'L6')).toMatchObject({ status: 'unknown', provenance: 'insufficient_evidence' });
     expect(listed.items.find((item) => item.lineId === 'L1')?.evidenceKind).toBe('photographs');
@@ -159,7 +161,7 @@ describe('severidad severity-v1', () => {
       subjectId: 'AF-000004',
       lineId: 'L1',
       assessment: 'visual_inference',
-      level: 'medio_leve',
+      level: 'medio',
     });
     expect(saved.status).toBe('recorded');
     const detail = await readCalibrationCase(archiveOf(files), 'AF-000004');
@@ -169,11 +171,13 @@ describe('severidad severity-v1', () => {
       treatment: 'repair_paint',
       priceMxn: 3600,
       severityAnnotation: {
-        level: 'medio_leve',
+        level: 'medio',
+        normalizedLevel: 'medio',
+        normalization: 'severity-v2-projection',
         status: 'proposed',
         provenance: 'visual_inference',
         inferenceMethod: 'visual_assessment',
-        scaleVersion: 'severity-v1',
+        scaleVersion: 'severity-v2',
         evidenceKind: 'photographs',
       },
     });
@@ -183,7 +187,7 @@ describe('severidad severity-v1', () => {
     const filtered = await listCalibrationSeverity(archiveOf(files), {
       part: 'puerta delantera',
       treatment: 'repair_paint',
-      severity: 'medio_leve',
+      severity: 'medio',
       validation: 'proposed',
       evidence: 'photographs',
     });
@@ -198,13 +202,13 @@ describe('severidad severity-v1', () => {
       subjectId: 'AF-000004',
       lineId: 'L1',
       assessment: 'visual_inference',
-      level: 'medio_leve',
+      level: 'leve',
     });
     await expect(ingestSeverityAssessment(files, {
       subjectId: 'AF-000004',
       lineId: 'L1',
       assessment: 'visual_inference',
-      level: 'medio_leve',
+      level: 'leve',
       validated: true,
     } as never)).rejects.toMatchObject({ code: 'rejected' });
     await expect(confirmSeverity(files, openEnv, owner, {
@@ -247,7 +251,7 @@ describe('severidad severity-v1', () => {
       status: 'validated',
       provenance: 'authenticated_owner',
     });
-    expect(detail.lines[0].severityAnnotation?.history.map((item) => item.level)).toEqual(['medio_leve', 'medio']);
+    expect(detail.lines[0].severityAnnotation?.history.map((item) => item.level)).toEqual(['leve', 'medio']);
     expect(detail.lines[0].severityAnnotation?.history[0].status).toBe('proposed');
     expect(detail.quotedTotalMxn).toBe(3600);
     expect(files.files.get('data/cases/AF-000004.json')?.content).toBe(body);
@@ -365,7 +369,7 @@ describe('severidad severity-v1', () => {
       subjectId: 'RQ-000031',
       lineId: 'L01',
       assessment: 'visual_inference',
-      level: 'medio_leve',
+      level: 'leve',
     });
     expect(proposed.status).toBe('recorded');
     const declared = await recordDeclaredSeverity(files, {
@@ -398,13 +402,13 @@ describe('severidad severity-v1', () => {
       subjectId: 'RQ-000032',
       lineId: 'L02',
       assessment: 'visual_inference',
-      level: 'medio_fuerte',
+      level: 'fuerte',
     });
     expect(await ingestSeverityAssessment(files, {
       subjectId: 'RQ-000032',
       lineId: 'L01',
       assessment: 'visual_inference',
-      level: 'medio_fuerte',
+      level: 'fuerte',
     })).toMatchObject({ status: 'already_recorded', annotationId: mounted.annotationId });
     const replacedDetail = await readCalibrationRepair(archiveOf(files), 'RQ-000032');
     const shared = replacedDetail.revisions[0].lines.map((line) => line.severityAnnotation?.annotationId);
@@ -542,7 +546,7 @@ describe('severidad severity-v1', () => {
       { line_id: 'L4', part: 'Cofre', price_mxn: 2200 },
     ], 16200);
     files.seed('data/cases/AF-000020.json', body);
-    const mild = await recordDeclaredSeverity(files, { subjectId: 'AF-000020', lineId: 'L1', level: 'medio_leve' });
+    const mild = await recordDeclaredSeverity(files, { subjectId: 'AF-000020', lineId: 'L1', level: 'leve' });
     const strong = await recordDeclaredSeverity(files, { subjectId: 'AF-000020', lineId: 'L2', level: 'fuerte' });
     const visual = await ingestSeverityAssessment(files, {
       subjectId: 'AF-000020',
@@ -559,7 +563,7 @@ describe('severidad severity-v1', () => {
       subjectId: 'AF-000020',
       declarationsReviewed: true,
       items: [
-        { lineId: 'L1', annotationId: mild.annotationId, level: 'medio_leve' },
+        { lineId: 'L1', annotationId: mild.annotationId, level: 'leve' },
         { lineId: 'L2', annotationId: strong.annotationId, level: 'fuerte' },
         { lineId: 'L3', annotationId: visual.annotationId, level: 'leve' },
         { lineId: 'L4', annotationId: unknown.annotationId, level: 'medio' },
@@ -571,7 +575,8 @@ describe('severidad severity-v1', () => {
     const detail = await readCalibrationCase(archiveOf(files), 'AF-000020');
     expect(detail.lines.map((line) => line.priceMxn)).toEqual([8500, 1900, 3600, 2200]);
     expect(detail.lines[0].severityAnnotation).toMatchObject({
-      level: 'medio_leve',
+      level: 'leve',
+      scaleVersion: 'severity-v2',
       status: 'validated',
       provenance: 'authenticated_owner',
     });
@@ -587,7 +592,7 @@ describe('severidad severity-v1', () => {
       subjectId: 'AF-000020',
       declarationsReviewed: true,
       items: [
-        { lineId: 'L1', annotationId: mild.annotationId, level: 'medio_leve' },
+        { lineId: 'L1', annotationId: mild.annotationId, level: 'leve' },
         { lineId: 'L3', annotationId: visual.annotationId, level: 'leve' },
       ],
     });
@@ -649,7 +654,7 @@ describe('severidad severity-v1', () => {
       const payload = {
         subjectId: 'AF-000020',
         declarationsReviewed: true,
-        items: [{ lineId: 'L1', annotationId: mild.annotationId, level: 'medio_leve' }],
+        items: [{ lineId: 'L1', annotationId: mild.annotationId, level: 'leve' }],
       };
       await expect(controller.confirmDeclarations({ ...owner, role: 'admin' }, payload)).rejects.toBeInstanceOf(ForbiddenException);
       await expect(controller.confirmDeclarations(undefined as unknown as AuthenticatedUser, payload)).rejects.toBeInstanceOf(UnauthorizedException);
@@ -710,5 +715,129 @@ describe('severidad severity-v1', () => {
     } as typeof summary)).rejects.toMatchObject({ code: 'rejected' });
     await expect(approveIntakeSummary(files, openEnv, { ...owner, role: 'admin' }, summary)).rejects.toMatchObject({ code: 'forbidden' });
     expect(files.files.get('data/cases/AF-000032.json')?.content).toBe(body);
+  });
+
+  it('abre un histórico de cinco niveles, proyecta la consulta y no cambia su aprobación ni su precio', async () => {
+    const files = new MemoryFiles();
+    const levels = ['leve', 'medio_leve', 'medio', 'medio_fuerte', 'fuerte'] as const;
+    const prices = [1000, 1100, 1200, 1300, 1400];
+    const body = visualCase('AF-000040', levels.map((level, index) => ({
+      line_id: `L${index + 1}`,
+      part: `Pieza ${level}`,
+      price_mxn: prices[index],
+    })), 6000);
+    files.seed('data/cases/AF-000040.json', body);
+    const actor = 'ab'.repeat(32);
+    const items = levels.map((level, index) => ({
+      annotation_id: `SV-00000${index + 1}`,
+      line_id: `L${index + 1}`,
+      zone_id: `af:L${index + 1}`,
+      level,
+      status: 'validated',
+      provenance: 'human_declaration',
+      scale_version: 'severity-v1',
+      authorization: 'authorized_intake',
+      actor_key: actor,
+      part: `Pieza ${level}`,
+      treatment: 'repair_paint',
+      evidence_kind: 'photographs',
+      inference_method: null,
+      current: true,
+      supersedes: null,
+    }));
+    const index = JSON.stringify({
+      schema_version: '1.0.0',
+      scale_version: 'severity-v1',
+      subject_id: 'AF-000040',
+      items,
+    });
+    files.seed('data/annotations/severity/visual/AF-000040/index.json', index);
+    files.seed('data/annotations/severity/index.json', JSON.stringify({
+      schema_version: '1.0.0',
+      scale_version: 'severity-v1',
+      records: items.map((item) => ({ ...item, subject_id: 'AF-000040', subject_kind: 'visual_case' })),
+    }));
+    const detail = await readCalibrationCase(archiveOf(files), 'AF-000040');
+    expect(detail.lines.map((line) => line.priceMxn)).toEqual(prices);
+    expect(detail.lines.map((line) => [line.severityAnnotation?.level, line.severityAnnotation?.normalizedLevel, line.severityAnnotation?.status, line.severityAnnotation?.scaleVersion])).toEqual([
+      ['leve', 'leve', 'validated', 'severity-v1'],
+      ['medio_leve', 'leve', 'validated', 'severity-v1'],
+      ['medio', 'medio', 'validated', 'severity-v1'],
+      ['medio_fuerte', 'fuerte', 'validated', 'severity-v1'],
+      ['fuerte', 'fuerte', 'validated', 'severity-v1'],
+    ]);
+    expect(detail.lines.every((line) => line.severityAnnotation?.normalization === 'severity-v2-projection')).toBe(true);
+    expect(detail.lines.every((line) => line.severityAnnotation?.authorization === 'authorized_intake')).toBe(true);
+    const leve = await listCalibrationSeverity(archiveOf(files), { severity: 'leve' });
+    expect(leve.items.map((item) => item.level).sort()).toEqual(['leve', 'medio_leve']);
+    const exact = await listCalibrationSeverity(archiveOf(files), { severity: 'medio_leve' });
+    expect(exact.items.map((item) => item.level)).toEqual(['medio_leve']);
+    const strong = await listCalibrationSeverity(archiveOf(files), { severity: 'fuerte' });
+    expect(strong.items.map((item) => item.level).sort()).toEqual(['fuerte', 'medio_fuerte']);
+    expect(files.writes).toEqual([]);
+    expect(files.files.get('data/cases/AF-000040.json')?.content).toBe(body);
+    expect(files.files.get('data/annotations/severity/visual/AF-000040/index.json')?.content).toBe(index);
+
+    const pendingBody = visualCase('AF-000041', [{ line_id: 'L1', part: 'Cofre', price_mxn: 3600 }], 3600);
+    files.seed('data/cases/AF-000041.json', pendingBody);
+    files.seed('data/annotations/severity/visual/AF-000041/index.json', JSON.stringify({
+      schema_version: '1.0.0',
+      scale_version: 'severity-v1',
+      subject_id: 'AF-000041',
+      items: [{
+        annotation_id: 'SV-000001',
+        line_id: 'L1',
+        zone_id: 'af:L1',
+        level: 'medio_leve',
+        status: 'proposed',
+        provenance: 'human_declaration',
+        scale_version: 'severity-v1',
+        authorization: null,
+        actor_key: null,
+        part: 'Cofre',
+        treatment: 'repair_paint',
+        evidence_kind: 'photographs',
+        inference_method: null,
+        current: true,
+        supersedes: null,
+      }],
+    }));
+    await expect(confirmSeverity(files, openEnv, owner, {
+      subjectId: 'AF-000041',
+      lineId: 'L1',
+      level: 'medio_leve',
+      lineReviewed: true,
+    })).rejects.toMatchObject({ code: 'invalid' });
+    const confirmed = await confirmDeclaredSeverities(files, openEnv, owner, {
+      subjectId: 'AF-000041',
+      declarationsReviewed: true,
+      items: [{ lineId: 'L1', annotationId: 'SV-000001', level: 'medio_leve' }],
+    });
+    expect(confirmed.complete).toBe(true);
+    const kept = await readCalibrationCase(archiveOf(files), 'AF-000041');
+    expect(kept.quotedTotalMxn).toBe(3600);
+    expect(kept.lines[0].severityAnnotation).toMatchObject({
+      level: 'medio_leve',
+      normalizedLevel: 'leve',
+      normalization: 'severity-v2-projection',
+      status: 'validated',
+      scaleVersion: 'severity-v1',
+      provenance: 'authenticated_owner',
+    });
+    expect(kept.lines[0].severityAnnotation?.history[0]).toMatchObject({
+      level: 'medio_leve',
+      status: 'proposed',
+      scaleVersion: 'severity-v1',
+    });
+    expect(files.files.get('data/cases/AF-000041.json')?.content).toBe(pendingBody);
+    expect(files.files.get('data/cases/AF-000040.json')?.content).toBe(body);
+    const commercial = JSON.stringify({ quote_id: 'CQ-000006', prices: { quoted: { amount_mxn: 32000 } } });
+    files.seed('data/commercial/quotes/CQ-000006.json', commercial);
+    await expect(confirmDeclaredSeverities(files, openEnv, owner, {
+      subjectId: 'CQ-000006',
+      declarationsReviewed: true,
+      items: [{ lineId: 'L1', annotationId: 'SV-000001', level: 'leve' }],
+    })).rejects.toMatchObject({ code: 'invalid' });
+    expect(files.files.get('data/commercial/quotes/CQ-000006.json')?.content).toBe(commercial);
   });
 });

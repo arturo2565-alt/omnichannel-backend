@@ -49,7 +49,7 @@ describe('CAL-027 quote authority', () => {
     ]);
   });
 
-  it('reads medio-leve for one zone and leaves the other unclassified', () => {
+  it('deja medio-leve sin clasificación y conserva la inferencia y el precio', () => {
     const result = applyQuoteAuthority({
       lineItems: [
         line('salpicadera trasera derecha', 8500, 'L1'),
@@ -60,11 +60,12 @@ describe('CAL-027 quote authority', () => {
       operatorStatement: 'Salpicadera trasera derecha: daño medio-leve. Fascia delantera sin otro dato.',
     });
     expect(result.severity).toEqual([
-      { lineId: 'L1', assessment: 'human_declaration', level: 'medio_leve' },
+      { lineId: 'L1', assessment: 'visual_inference', level: 'leve' },
     ]);
-    expect(result.severity?.some((item) => item.assessment === 'visual_inference')).toBe(false);
     expect(result.severity?.some((item) => item.lineId === 'L2')).toBe(false);
-    expect(String(result.visualObservations)).toContain('no sustituye la severidad declarada');
+    expect(String(result.visualObservations)).toContain('sin clasificación');
+    expect(JSON.stringify(result.lineItems)).toContain('8500');
+    expect(JSON.stringify(result)).not.toContain('medio_leve');
     expect(JSON.stringify(result)).not.toContain('authenticated_owner');
     expect(JSON.stringify(result)).not.toContain('validated');
   });
@@ -80,9 +81,10 @@ describe('CAL-027 quote authority', () => {
       operatorStatement: 'Salpicadera trasera derecha: daño medio-leve. Fascia delantera: daño fuerte.',
     });
     expect(result.severity).toEqual([
-      { lineId: 'L1', assessment: 'human_declaration', level: 'medio_leve' },
       { lineId: 'L2', assessment: 'human_declaration', level: 'fuerte' },
     ]);
+    expect(String(result.visualObservations)).toContain('sin clasificación');
+    expect(JSON.stringify(result)).not.toContain('medio_leve');
   });
 
   it('keeps both declared sides and the level of each line', () => {
@@ -99,11 +101,9 @@ describe('CAL-027 quote authority', () => {
       expect.objectContaining({ part: 'Puerta trasera derecha' }),
       expect.objectContaining({ part: 'Puerta trasera izquierda' }),
     ]);
-    expect(result.severity).toEqual([
-      { lineId: 'L1', assessment: 'human_declaration', level: 'medio_fuerte' },
-      { lineId: 'L2', assessment: 'human_declaration', level: 'medio_leve' },
-    ]);
-    expect(String(result.visualObservations)).not.toContain('sin clasificación');
+    expect(result.severity).toBeNull();
+    expect(String(result.visualObservations)).toContain('sin clasificación');
+    expect(JSON.stringify(result.lineItems)).toContain('4400');
   });
 
   it('leaves an ambiguous expression unclassified', () => {

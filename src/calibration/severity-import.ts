@@ -118,7 +118,11 @@ export async function applySeverityImport(
           sibling.annotationId = saved.annotationId;
         }
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof SeverityError && err.code === 'invalid') {
+        item.status = 'rejected';
+        continue;
+      }
       item.status = 'pending';
     }
   }

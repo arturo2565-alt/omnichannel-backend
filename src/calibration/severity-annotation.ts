@@ -4,21 +4,44 @@ import { calibrationQueryAccess } from './calibration-access';
 import { clearCalibrationReadCache } from './calibration-read-cache';
 
 /**
- * Anotación severity-v1 por pieza. No reescribe el expediente ni el precio.
+ * Anotación de severidad por pieza. No reescribe el expediente ni el precio.
+ * severity-v2 clasifica lo nuevo en leve, medio y fuerte.
+ * severity-v1 sigue siendo la escala de las declaraciones ya guardadas.
  * Una propuesta de IA no queda validada. La validación solo sale de la
  * sesión autenticada del propietario.
  */
 
 export const SEVERITY_SCHEMA_VERSION = '1.0.0';
-export const SEVERITY_SCALE_VERSION = 'severity-v1';
+export const SEVERITY_V1_SCALE = 'severity-v1' as const;
+export const SEVERITY_V2_SCALE = 'severity-v2' as const;
+/** Escala que reciben las clasificaciones nuevas. */
+export const SEVERITY_SCALE_VERSION = SEVERITY_V2_SCALE;
+export const SEVERITY_NORMALIZATION = 'severity-v2-projection' as const;
 export const SEVERITY_INFERENCE_METHOD = 'visual_assessment';
-export const SEVERITY_LEVELS = ['leve', 'medio_leve', 'medio', 'medio_fuerte', 'fuerte'] as const;
-export type SeverityLevel = (typeof SEVERITY_LEVELS)[number];
+export const SEVERITY_V1_LEVELS = ['leve', 'medio_leve', 'medio', 'medio_fuerte', 'fuerte'] as const;
+export const SEVERITY_V2_LEVELS = ['leve', 'medio', 'fuerte'] as const;
+/** Niveles históricos que siguen siendo legibles. Las escrituras nuevas usan SEVERITY_V2_LEVELS. */
+export const SEVERITY_LEVELS = SEVERITY_V1_LEVELS;
+export type SeverityLevel = (typeof SEVERITY_V1_LEVELS)[number];
+export type SeverityOperationalLevel = (typeof SEVERITY_V2_LEVELS)[number];
+export type SeverityScaleVersion = typeof SEVERITY_V1_SCALE | typeof SEVERITY_V2_SCALE;
+
+/**
+ * Proyección de consulta. No es una validación humana ni sustituye el nivel guardado.
+ * leve y medio_leve → leve; medio → medio; medio_fuerte y fuerte → fuerte.
+ */
+export function normalizeSeverityLevel(level: SeverityLevel | null): SeverityOperationalLevel | null {
+  if (level === 'leve' || level === 'medio_leve') return 'leve';
+  if (level === 'medio') return 'medio';
+  if (level === 'medio_fuerte' || level === 'fuerte') return 'fuerte';
+  return null;
+}
 export type SeverityStatus = 'proposed' | 'validated' | 'unknown';
 export type SeverityProvenance = 'visual_inference' | 'human_declaration' | 'insufficient_evidence' | 'authenticated_owner';
 export type SeverityEvidenceKind = 'photographs' | 'text_only' | 'not_provided';
 
-const LEVELS = new Set<string>(SEVERITY_LEVELS);
+const LEVELS = new Set<string>(SEVERITY_V1_LEVELS);
+const OPERATIONAL_LEVELS = new Set<string>(SEVERITY_V2_LEVELS);
 const SUBJECT_ID = /^(?:AF|RQ)-\d{6}$/;
 const LINE_ID = /^[A-Za-z0-9_-]{1,40}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
@@ -58,9 +81,11 @@ export type SeverityNote = {
   annotationId: string;
   lineId: string;
   level: SeverityLevel | null;
+  normalizedLevel: SeverityOperationalLevel | null;
+  normalization: typeof SEVERITY_NORMALIZATION | null;
   status: SeverityStatus;
   provenance: SeverityProvenance;
-  scaleVersion: typeof SEVERITY_SCALE_VERSION | null;
+  scaleVersion: SeverityScaleVersion | null;
   part: string;
   treatment: string | null;
   evidenceKind: SeverityEvidenceKind;
@@ -72,7 +97,7 @@ export type SeverityNote = {
     level: SeverityLevel | null;
     status: SeverityStatus;
     provenance: SeverityProvenance;
-    scaleVersion: typeof SEVERITY_SCALE_VERSION | null;
+    scaleVersion: SeverityScaleVersion | null;
     inferenceMethod: typeof SEVERITY_INFERENCE_METHOD | null;
   }>;
 };
@@ -91,7 +116,7 @@ type StoredItem = {
   level: SeverityLevel | null;
   status: SeverityStatus;
   provenance: SeverityProvenance;
-  scale_version: typeof SEVERITY_SCALE_VERSION | null;
+  scale_version: SeverityScaleVersion | null;
   authorization: 'authenticated_owner' | 'authorized_intake' | null;
   actor_key: string | null;
   part: string;
@@ -149,7 +174,7 @@ export async function ingestSeverityAssessment(
   if (assessment !== 'visual_inference' && assessment !== 'insufficient_evidence') throw new SeverityError('rejected');
   const level = assessment === 'insufficient_evidence' ? null : request.level ?? null;
   if (assessment === 'insufficient_evidence' && request.level != null) throw new SeverityError('rejected');
-  if (assessment === 'visual_inference' && !isLevel(level)) throw new SeverityError('invalid');
+  if (assessment === 'visual_inference' && !isOperationalLevel(level)) throw new SeverityError('invalid');
   const stored = await storeObservation(files, subjectId, lineId, {
     level,
     status: assessment === 'insufficient_evidence' ? 'unknown' : 'proposed',
@@ -167,7 +192,7 @@ export async function recordDeclaredSeverity(
   request: { subjectId: string; lineId: string; level: SeverityLevel },
 ): Promise<{ status: 'recorded' | 'already_recorded' | 'retained'; annotationId: string }> {
   rejectClientFields(request, DECLARATION_FIELDS);
-  if (!SUBJECT_ID.test(request.subjectId) || !LINE_ID.test(request.lineId) || !isLevel(request.level)) {
+  if (!SUBJECT_ID.test(request.subjectId) || !LINE_ID.test(request.lineId) || !isOperationalLevel(request.level)) {
     throw new SeverityError('invalid');
   }
   const stored = await storeObservation(files, request.subjectId, request.lineId, {
@@ -211,7 +236,7 @@ export async function importSeverityProposal(
   }
   if (assessment === 'insufficient_evidence' && request.level != null) throw new SeverityError('rejected');
   const level = assessment === 'insufficient_evidence' ? null : request.level ?? null;
-  if (assessment !== 'insufficient_evidence' && !isLevel(level)) throw new SeverityError('invalid');
+  if (assessment !== 'insufficient_evidence' && !isOperationalLevel(level)) throw new SeverityError('invalid');
   const stored = await storeObservation(files, request.subjectId, request.lineId, {
     level,
     status: assessment === 'insufficient_evidence' ? 'unknown' : 'proposed',
@@ -362,7 +387,8 @@ export async function confirmSeverity(
   if (!user) throw new SeverityError('unauthorized');
   if (access !== 'open') throw new SeverityError('forbidden');
   rejectClientFields(request, CONFIRM_FIELDS);
-  if (request.lineReviewed !== true || !isLevel(request.level)) throw new SeverityError('rejected');
+  if (request.lineReviewed !== true) throw new SeverityError('rejected');
+  if (!isOperationalLevel(request.level)) throw new SeverityError('invalid');
   const stored = await storeObservation(files, request.subjectId, request.lineId, {
     level: request.level,
     status: 'validated',
@@ -480,6 +506,8 @@ export function presentSeverityIndex(content: string, subjectId: string): Severi
       annotationId: current.annotation_id,
       lineId: current.line_id,
       level: current.level,
+      normalizedLevel: normalizeSeverityLevel(current.level),
+      normalization: current.level ? SEVERITY_NORMALIZATION : null,
       status: current.status,
       provenance: current.provenance,
       scaleVersion: current.scale_version,
@@ -513,6 +541,8 @@ export function presentSeverityCatalog(content: string): Array<Omit<SeverityNote
         annotationId: note.annotation_id,
         lineId: note.line_id,
         level: note.level,
+        normalizedLevel: normalizeSeverityLevel(note.level),
+        normalization: note.level ? SEVERITY_NORMALIZATION : null,
         status: note.status,
         provenance: note.provenance,
         scaleVersion: note.scale_version,
@@ -596,7 +626,7 @@ async function storeObservation(
   }
   if (items.length >= MAX_ITEMS) throw new SeverityError('limit');
   const annotationId = nextId(items.map((item) => item.annotation_id));
-  const scale = next.level ? SEVERITY_SCALE_VERSION : null;
+  const scale = writtenScale(next.level, current);
   const document = {
     schema_version: SEVERITY_SCHEMA_VERSION,
     scale_version: scale,
@@ -637,7 +667,7 @@ async function storeObservation(
   });
   await files.write(indexPath, canonical({
     schema_version: SEVERITY_SCHEMA_VERSION,
-    scale_version: SEVERITY_SCALE_VERSION,
+    scale_version: envelopeScale(items),
     subject_kind: subject.kind,
     subject_id: subjectId,
     items,
@@ -707,7 +737,7 @@ async function publishCatalog(
   }
   const next = canonical({
     schema_version: SEVERITY_SCHEMA_VERSION,
-    scale_version: SEVERITY_SCALE_VERSION,
+    scale_version: envelopeScale(kept),
     records: kept,
   });
   if (currentFile?.content === next) return;
@@ -853,6 +883,23 @@ function nextId(used: string[]): string {
 
 function isLevel(value: unknown): value is SeverityLevel {
   return typeof value === 'string' && LEVELS.has(value);
+}
+
+function isOperationalLevel(value: unknown): value is SeverityOperationalLevel {
+  return typeof value === 'string' && OPERATIONAL_LEVELS.has(value);
+}
+
+function writtenScale(level: SeverityLevel | null, current: StoredItem | null): SeverityScaleVersion | null {
+  if (!level) return null;
+  if (level === 'medio_leve' || level === 'medio_fuerte') return SEVERITY_V1_SCALE;
+  if (current?.level === level && current.scale_version === SEVERITY_V1_SCALE) return SEVERITY_V1_SCALE;
+  return SEVERITY_V2_SCALE;
+}
+
+function envelopeScale(items: Array<{ current?: boolean; scale_version?: SeverityScaleVersion | null }>): SeverityScaleVersion {
+  return items.some((item) => item.current !== false && item.scale_version === SEVERITY_V2_SCALE)
+    ? SEVERITY_V2_SCALE
+    : SEVERITY_V1_SCALE;
 }
 
 function actorKey(userId: string): string {

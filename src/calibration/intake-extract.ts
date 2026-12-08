@@ -78,12 +78,11 @@ const TREATMENTS: Array<{ pattern: RegExp; treatment: IntakeTreatment }> = [
 ];
 
 const LEVELS: Array<{ pattern: RegExp; level: IntakeSeverity }> = [
-  { pattern: /(?<![a-z])(?:dano\s+)?medio[\s-]+leve(?![a-z])/, level: 'medio_leve' },
-  { pattern: /(?<![a-z])(?:dano\s+)?medio[\s-]+fuerte(?![a-z])/, level: 'medio_fuerte' },
   { pattern: /(?<![a-z])(?:dano\s+)?fuerte(?![a-z])/, level: 'fuerte' },
   { pattern: /(?<![a-z])(?:dano\s+)?leve(?![a-z])/, level: 'leve' },
-  { pattern: /(?<![a-z])(?:dano\s+)?medio(?![a-z-])/, level: 'medio' },
+  { pattern: /(?<![a-z])(?:dano\s+)?medio(?![\s-]*(?:leve|fuerte))(?![a-z])/, level: 'medio' },
 ];
+const RETIRED_SEVERITY = /medio[\s-]+(?:leve|fuerte)/;
 
 const MAKES: Array<{ name: string; label: string }> = [
   ['volkswagen', 'Volkswagen'],
@@ -113,7 +112,7 @@ const VEHICLE_COLORS = new Set([
 ]);
 
 export const INTAKE_TREATMENTS = ['repair_paint', 'paint', 'replace_paint', 'replace', 'mount_and_paint'] as const;
-export const INTAKE_SEVERITIES = ['leve', 'medio_leve', 'medio', 'medio_fuerte', 'fuerte'] as const;
+export const INTAKE_SEVERITIES = ['leve', 'medio', 'fuerte'] as const;
 export const INTAKE_VIABILITIES = ['repairable', 'non_repairable', 'uncertain', 'unknown'] as const;
 export const INTAKE_PRICE_BASES = ['customer_estimate', 'acquisition_cost', 'supplier_confirmed', 'contracted', 'unknown'] as const;
 export const INTAKE_REPLACEMENT_KINDS = ['generic_high_quality', 'oem', 'used_reconditioned'] as const;
@@ -1020,6 +1019,15 @@ function readLines(text: string, gaps: string[], notes: string[]): IntakeLine[] 
         notes.push(`No se pudo interpretar el tratamiento en: ${clip(block.raw)}`);
       }
     }
+    if (
+      block.treatment != null
+      && block.priceMxn != null
+      && block.charge !== 'replacement_part'
+      && !block.severity
+      && RETIRED_SEVERITY.test(fold(block.raw))
+    ) {
+      notes.push(`La severidad escrita de ${block.part} no es leve, medio ni fuerte. Queda sin clasificación.`);
+    }
     if (block.treatment != null && block.priceMxn != null) {
       complete.push({
         part: block.part,
@@ -1142,6 +1150,7 @@ function scopeOf(raw: string, treatment: IntakeTreatment | null): string | null 
 
 function severityOf(line: string): { level: IntakeSeverity; source: 'human_declaration' | 'visual_inference' } | null {
   const folded = fold(line);
+  if (RETIRED_SEVERITY.test(folded)) return null;
   const level = LEVELS.find((item) => item.pattern.test(folded))?.level;
   if (!level) return null;
   return { level, source: /se observa/.test(folded) ? 'visual_inference' : 'human_declaration' };

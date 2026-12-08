@@ -163,11 +163,13 @@ describe('CAL-021C severity on repair import', () => {
     const report = await run(quote('sintetico-fascia-001', [
       part('fascia delantera', 2900, 'L01'),
       labor('fascia delantera', 'mount_and_paint', 3400, 'L02'),
-    ], 6300, [{ lineId: 'L02', assessment: 'human_declaration', level: 'medio_fuerte' }]));
+    ], 6300, [{ lineId: 'L02', assessment: 'human_declaration', level: 'fuerte' }]));
     const saved = notes(memory.files);
     expect(report.enriched).toBe(true);
     expect(saved).toHaveLength(1);
     expect(saved[0][1].text).toContain('"treatment": "replace_paint"');
+    expect(saved[0][1].text).toContain('"level": "fuerte"');
+    expect(saved[0][1].text).toContain('"scale_version": "severity-v2"');
     expect(saved[0][1].text).toContain('"provenance": "human_declaration"');
     expect(saved[0][1].text).toContain('"status": "proposed"');
     expect(saved[0][1].text).not.toContain('"status": "validated"');
@@ -208,7 +210,7 @@ describe('CAL-021C severity on repair import', () => {
     const { memory, run } = open();
     const input = quote('sintetico-conflicto-001', [
       labor('puerta trasera izquierda', 'paint', 600, 'L01'),
-    ], 600, [{ lineId: 'L01', assessment: 'visual_inference', level: 'medio_leve' }]);
+    ], 600, [{ lineId: 'L01', assessment: 'visual_inference', level: 'medio' }]);
     await run(input);
     const stored = memory.files.get('data/repairs/quotes/RQ-000001.json')?.text;
     const repeated = await run(input);
@@ -233,8 +235,20 @@ describe('CAL-021C severity on repair import', () => {
     expect(changed.severity?.status).toBe('conflict');
     expect(changed.enriched).toBe(false);
     expect(notes(memory.files)).toHaveLength(1);
-    expect(notes(memory.files)[0][1].text).toContain('"level": "medio_leve"');
+    expect(notes(memory.files)[0][1].text).toContain('"level": "medio"');
+    expect(notes(memory.files)[0][1].text).not.toContain('"level": "medio_leve"');
     expect(memory.files.get('data/repairs/quotes/RQ-000001.json')?.text).toBe(stored);
+  });
+
+  it('rechaza medio-leve en una cotización nueva y conserva el importe', async () => {
+    const { memory, run } = open();
+    const report = await run(quote('sintetico-escala-001', [
+      labor('cofre', 'repair', 700, 'L01'),
+    ], 700, [{ lineId: 'L01', assessment: 'human_declaration', level: 'medio_leve' }]));
+    expect(report).toMatchObject({ result: 'ok', enriched: false });
+    expect(report.severity?.status).toBe('rejected');
+    expect(notes(memory.files)).toHaveLength(0);
+    expect(memory.files.get('data/repairs/quotes/RQ-000001.json')?.text).toContain('"amount_mxn": 700');
   });
 
   it('does not invent a level for a generic service or for missing evidence', async () => {

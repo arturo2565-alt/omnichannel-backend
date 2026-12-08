@@ -798,9 +798,11 @@ describe('CAL-027 human quote authority', () => {
     expect(stored).toContain('No es un hecho confirmado');
     expect(notes).toHaveLength(2);
     expect(notes.join('\n')).toContain('"provenance": "human_declaration"');
-    expect(notes.join('\n')).toContain('"level": "medio_leve"');
     expect(notes.join('\n')).toContain('"level": "fuerte"');
-    expect(notes.join('\n')).not.toContain('"provenance": "visual_inference"');
+    expect(notes.join('\n')).toContain('"provenance": "visual_inference"');
+    expect(notes.join('\n')).toContain('"level": "leve"');
+    expect(notes.join('\n')).not.toContain('"level": "medio_leve"');
+    expect(stored).toContain('sin clasificación');
     expect(notes.join('\n')).not.toContain('"status": "validated"');
     expect(deps.store.uploads).toHaveLength(2);
   });
@@ -856,7 +858,7 @@ describe('CAL-021C severity on visual import', () => {
         damage_severity: 'unknown',
         validation: 'human_confirmed',
       }],
-      severity: [{ lineId: 'L1', assessment: 'visual_inference', level: 'medio_leve' }],
+      severity: [{ lineId: 'L1', assessment: 'visual_inference', level: 'medio' }],
     };
     const report = await importCalibrationCase(stagingEnv(), input, depsOf(route));
     const stored = route.github.files.get('data/cases/AF-000004.json')?.text ?? '';
@@ -877,7 +879,8 @@ describe('CAL-021C severity on visual import', () => {
     expect(stored).toContain('"damage_severity": "unknown"');
     expect(annotation).toContain('"status": "proposed"');
     expect(annotation).toContain('"provenance": "visual_inference"');
-    expect(annotation).toContain('"level": "medio_leve"');
+    expect(annotation).toContain('"level": "medio"');
+    expect(annotation).toContain('"scale_version": "severity-v2"');
     expect(annotation).not.toContain('validated');
     expect(annotation).not.toContain('3600');
     expect(route.github.files.get('data/cases/AF-000001.json')?.text).toBe(PROTECTED);
