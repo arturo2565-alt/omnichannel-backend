@@ -4,7 +4,7 @@ import {
   type ColorFiles,
   type ColorReading,
 } from './color-annotation';
-import { explicitFinishToken, explicitPaintPair, paintSystemOfFinish } from './paint-class';
+import { explicitFinishToken, explicitPaintPair, paintFinishConflict, resolveFinish } from './paint-class';
 
 /**
  * El color es opcional. Si el expediente ya quedó guardado y la anotación
@@ -126,6 +126,7 @@ export function interpretColorStatement(value: string, options?: { paintRequest?
   if (knownVisuals.length === 1) return compose(knownVisuals[0], 'visual_inference', null, null, text);
   if (requestedLabel) return compose(null, 'unknown', requestedLabel, knownOriginals[0] ?? null, text);
   if (phraseFinish) return compose(null, 'unknown', null, null, text);
+  if (paintFinishConflict(text)) return unknownReading();
   return null;
 }
 
@@ -281,10 +282,8 @@ function compose(
   const labeledFinish = single(FINISH, text);
   const paired = explicitPaintPair(text);
   const trailing = paired && exterior && fold(paired.color) === fold(exterior) ? paired.finish : null;
-  const phrase = explicitFinishToken(text);
-  const present = [labeledFinish, trailing, phrase].filter((item): item is string => Boolean(item));
-  const systems = new Set(present.map((item) => paintSystemOfFinish(item)));
-  const finish = systems.size > 1 ? null : present[0] ?? null;
+  const resolved = resolveFinish(text, [labeledFinish, trailing]);
+  const finish = resolved.status === 'resolved' ? resolved.token : null;
   const paintCode = single(CODE, text);
   return {
     exteriorColor: exterior,

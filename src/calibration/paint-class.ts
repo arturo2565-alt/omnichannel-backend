@@ -24,16 +24,18 @@ const BASE_WORDS: Record<Exclude<BaseColor, 'OTHER'>, string[]> = {
   GREEN_YELLOW: ['verde', 'amarillo'],
 };
 const OTHER_WORDS = ['naranja', 'cafe', 'beige', 'dorado', 'cobre', 'bronce', 'arena'];
-const STANDARD_FINISH = new Set(['metalico', 'metalizado', 'solido', 'brillante', 'bicapa']);
-const FINISH_WORDS = new Set([...STANDARD_FINISH, 'mate', 'satinado', 'tricapa', 'perlado']);
-const SYSTEM_PHRASES: Array<{ token: string; system: PaintSystem; pattern: RegExp }> = [
-  { token: 'tricapa', system: 'PEARL_TRICOAT', pattern: /(?:\btri[\s-]?capa\b|\bpearl[\s-]?tricoat\b)/iu },
-  { token: 'satinado', system: 'SPECIAL_MATTE', pattern: /\bsatinado\b/iu },
-  { token: 'mate', system: 'SPECIAL_MATTE', pattern: /\bmate\b/iu },
-  { token: 'bicapa', system: 'STANDARD', pattern: /\bbicapa\b/iu },
-  { token: 'metálico', system: 'STANDARD', pattern: /\bmet[aá]lico\b|\bmetalizado\b/iu },
-  { token: 'sólido', system: 'STANDARD', pattern: /\bs[oó]lido\b/iu },
-  { token: 'brillante', system: 'STANDARD', pattern: /\bbrillante\b/iu },
+const EFFECT_FINISH = new Set(['metalico', 'metalizado', 'solido', 'brillante']);
+const FINISH_WORDS = new Set([...EFFECT_FINISH, 'bicapa', 'mate', 'satinado', 'tricapa', 'perlado']);
+type FinishKind = 'process' | 'effect' | 'descriptive';
+type FinishHit = { token: string; system: PaintSystem | null; kind: FinishKind };
+const SYSTEM_PHRASES: Array<FinishHit & { pattern: RegExp }> = [
+  { token: 'tricapa', system: 'PEARL_TRICOAT', kind: 'process', pattern: /(?:\btri[\s-]?capa\b|\bpearl[\s-]?tricoat\b)/iu },
+  { token: 'satinado', system: 'SPECIAL_MATTE', kind: 'process', pattern: /\bsatinado\b/iu },
+  { token: 'mate', system: 'SPECIAL_MATTE', kind: 'process', pattern: /\bmate\b/iu },
+  { token: 'bicapa', system: 'STANDARD', kind: 'process', pattern: /\bbicapa\b/iu },
+  { token: 'metálico', system: 'STANDARD', kind: 'effect', pattern: /\bmet[aá]lico\b|\bmetalizado\b/iu },
+  { token: 'sólido', system: 'STANDARD', kind: 'effect', pattern: /\bs[oó]lido\b/iu },
+  { token: 'brillante', system: 'STANDARD', kind: 'effect', pattern: /\bbrillante\b/iu },
 ];
 
 export type PaintClass = {
@@ -51,12 +53,11 @@ export type OemColorGuess = {
 
 export function classifyPaintColor(literal: string | null, finish: string | null): PaintClass {
   const text = literal?.trim() || null;
-  const fromFinish = paintSystemOfFinish(finish);
-  const fromLiteral = explicitPaintSystem(text);
+  const resolved = resolveFinish(text, [finish]);
   return {
     literalColor: text,
     baseColor: baseColorOfLiteral(text),
-    paintSystem: fromFinish && fromLiteral && fromFinish !== fromLiteral ? null : fromFinish ?? fromLiteral,
+    paintSystem: resolved.status === 'resolved' ? resolved.system : null,
   };
 }
 
@@ -71,26 +72,45 @@ export function baseColorOfLiteral(literal: string | null): BaseColor | null {
 }
 
 export function paintSystemOfFinish(finish: string | null): PaintSystem | null {
-  const token = fold(finish ?? '');
-  if (!token) return null;
-  if (token === 'mate' || token === 'satinado') return 'SPECIAL_MATTE';
-  if (token === 'tricapa') return 'PEARL_TRICOAT';
-  if (STANDARD_FINISH.has(token)) return 'STANDARD';
-  return null;
+  return classifyFinishToken(finish)?.system ?? null;
 }
 
-/** El perlado se conserva como acabado escrito. No autoriza tricapa por sí solo. */
+/** El metálico describe el efecto. Un proceso explícito, como tricapa, lo prevalece. Dos procesos distintos quedan pendientes. */
 export function explicitPaintSystem(text: string | null): PaintSystem | null {
-  const found = systemPhrases(text);
-  const systems = new Set(found.map((item) => item.system));
-  if (systems.size !== 1) return null;
-  return [...systems][0];
+  const resolved = resolveFinish(text);
+  return resolved.status === 'resolved' ? resolved.system : null;
 }
 
 export function explicitFinishToken(text: string | null): string | null {
-  const found = systemPhrases(text);
-  if (found.length !== 1) return null;
-  return found[0].token;
+  const resolved = resolveFinish(text);
+  return resolved.status === 'resolved' ? resolved.token : null;
+}
+
+export function paintFinishConflict(text: string | null): boolean {
+  return resolveFinish(text).status === 'conflict';
+}
+
+export function resolveFinish(text: string | null, extra: Array<string | null> = []):
+  { status: 'resolved'; token: string; system: PaintSystem | null } | { status: 'conflict' } | { status: 'absent' } {
+  const found = new Map<string, FinishHit>();
+  for (const phrase of systemPhrases(text)) found.set(fold(phrase.token), phrase);
+  for (const token of extra) {
+    const hit = classifyFinishToken(token);
+    if (hit) found.set(fold(hit.token), hit);
+  }
+  const items = [...found.values()];
+  if (items.length === 0) return { status: 'absent' };
+  const processes = items.filter((item) => item.kind === 'process');
+  if (new Set(processes.map((item) => item.system)).size > 1 || new Set(processes.map((item) => fold(item.token))).size > 1) {
+    return { status: 'conflict' };
+  }
+  if (processes.length === 1) return { status: 'resolved', token: processes[0].token, system: processes[0].system };
+  const effects = items.filter((item) => item.kind === 'effect');
+  if (new Set(effects.map((item) => item.system)).size > 1) return { status: 'conflict' };
+  if (effects.length > 0) return { status: 'resolved', token: effects[0].token, system: effects[0].system };
+  const descriptive = items.filter((item) => item.kind === 'descriptive');
+  if (descriptive.length === 1) return { status: 'resolved', token: descriptive[0].token, system: null };
+  return descriptive.length > 1 ? { status: 'conflict' } : { status: 'absent' };
 }
 
 export function finishTokenForSystem(system: PaintSystem | null): string | null {
@@ -194,9 +214,21 @@ function authorizedAmount(line: PaintMoneyLine): number | null {
   return amount;
 }
 
-function systemPhrases(text: string | null): Array<{ token: string; system: PaintSystem }> {
+function systemPhrases(text: string | null): FinishHit[] {
   const source = text ?? '';
-  return SYSTEM_PHRASES.filter((phrase) => phrase.pattern.test(source)).map((phrase) => ({ token: phrase.token, system: phrase.system }));
+  return SYSTEM_PHRASES.filter((phrase) => phrase.pattern.test(source)).map(({ token, system, kind }) => ({ token, system, kind }));
+}
+
+function classifyFinishToken(finish: string | null): FinishHit | null {
+  const token = fold(finish ?? '');
+  const written = finish?.trim() || '';
+  if (!token || !written) return null;
+  if (token === 'perlado') return { token: written, system: null, kind: 'descriptive' };
+  if (token === 'mate' || token === 'satinado') return { token: written, system: 'SPECIAL_MATTE', kind: 'process' };
+  if (token === 'tricapa') return { token: written, system: 'PEARL_TRICOAT', kind: 'process' };
+  if (token === 'bicapa') return { token: written, system: 'STANDARD', kind: 'process' };
+  if (EFFECT_FINISH.has(token)) return { token: written, system: 'STANDARD', kind: 'effect' };
+  return null;
 }
 
 function fold(value: string): string {

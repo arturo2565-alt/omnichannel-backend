@@ -64,6 +64,8 @@ describe('clase de pintura', () => {
     expect(classifyPaintColor('tricapa', null).paintSystem).toBe('PEARL_TRICOAT');
     expect(classifyPaintColor('blanco perlado', null)).toMatchObject({ literalColor: 'blanco perlado', baseColor: 'WHITE', paintSystem: null });
     expect(classifyPaintColor('blanco', 'perlado')).toMatchObject({ baseColor: 'WHITE', paintSystem: null });
+    expect(classifyPaintColor('rojo metálico tricapa', null)).toMatchObject({ literalColor: 'rojo metálico tricapa', baseColor: 'RED', paintSystem: 'PEARL_TRICOAT' });
+    expect(classifyPaintColor('bicapa y tricapa', null).paintSystem).toBeNull();
     expect(classifyPaintColor('negro', 'satinado')).toMatchObject({ baseColor: 'BLACK', paintSystem: 'SPECIAL_MATTE' });
   });
 
@@ -75,6 +77,9 @@ describe('clase de pintura', () => {
       finishProvenance: 'human_declaration',
     });
     expect(interpretColorStatement('Rojo metálico')).toMatchObject({ exteriorColor: 'Rojo', finish: 'metálico' });
+    expect(interpretColorStatement('Rojo metálico tricapa')).toMatchObject({ exteriorColor: 'Rojo', finish: 'tricapa' });
+    expect(interpretColorStatement('Rojo metálico y acabado tricapa')).toMatchObject({ exteriorColor: 'Rojo', finish: 'tricapa' });
+    expect(interpretColorStatement('Bicapa y tricapa')).toMatchObject({ exteriorColor: null, exteriorProvenance: 'unknown', finish: null });
     expect(interpretColorStatement('Negro mate')).toMatchObject({ exteriorColor: 'Negro', finish: 'mate' });
     expect(interpretColorStatement('Blanco')).toMatchObject({ exteriorColor: 'Blanco', finish: null });
     expect(interpretColorStatement('bicapa')).toMatchObject({ exteriorColor: null, finish: 'bicapa', finishProvenance: 'human_declaration' });
@@ -82,7 +87,6 @@ describe('clase de pintura', () => {
     expect(interpretColorStatement('sistema bicapa')).toMatchObject({ finish: 'bicapa' });
     expect(interpretColorStatement('tricapa')).toMatchObject({ finish: 'tricapa' });
     expect(interpretColorStatement('blanco perlado')).toMatchObject({ exteriorColor: 'blanco', finish: 'perlado' });
-    expect(interpretColorStatement('Rojo metálico y acabado tricapa')).toMatchObject({ exteriorColor: 'Rojo', finish: null });
     expect(explicitPaintPair('Puerta rojo y fascia azul')).toBeNull();
   });
 
