@@ -200,6 +200,30 @@ export function signAuthenticatedDelivery(env: NodeJS.ProcessEnv, locator: Photo
   return url;
 }
 
+export async function readCalibrationRepositoryRevision(
+  env: NodeJS.ProcessEnv,
+  transport: typeof fetch = fetch,
+): Promise<string> {
+  const token = await mintCalibrationReadToken(env, transport);
+  const response = await transport(
+    'https://api.github.com/repos/arturo2565-alt/pegazuz-calibration-data/commits/main',
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+    },
+  );
+  if (!response.ok) throw new Error('Calibration archive could not be read');
+  const body = await response.json() as { sha?: unknown };
+  if (typeof body.sha !== 'string' || !/^[0-9a-f]{40}$/.test(body.sha)) {
+    throw new Error('Calibration archive could not be read');
+  }
+  return body.sha;
+}
+
 export function liveCalibrationArchive(env: NodeJS.ProcessEnv, transport: typeof fetch = fetch): CalibrationArchive {
   let cached: ReadGrant | null = null;
   const github = new CalibrationQueryGithub(async () => {

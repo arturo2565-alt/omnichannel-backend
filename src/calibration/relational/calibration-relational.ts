@@ -162,20 +162,30 @@ export function planHumanCopy(): {
 }
 
 export function calibrationChangeAuthorizations(): {
-  copy: { flag: 'CALIBRATION_PG_HUMAN_COPY'; granted: false; changesReader: false; changesWriter: false };
+  copy: {
+    flag: 'CALIBRATION_PG_HUMAN_COPY';
+    confirmation: 'github-readonly';
+    granted: false;
+    changesReader: false;
+    changesWriter: false;
+  };
   reader: { flag: 'CALIBRATION_READ_STORE'; granted: false; requires: 'shadow_match_after_authorized_human_copy' };
   writer: { flag: 'CALIBRATION_PG_WRITE'; granted: false; requires: 'separate_authorization' };
 } {
   return {
-    copy: { flag: 'CALIBRATION_PG_HUMAN_COPY', granted: false, changesReader: false, changesWriter: false },
+    copy: {
+      flag: 'CALIBRATION_PG_HUMAN_COPY',
+      confirmation: 'github-readonly',
+      granted: false,
+      changesReader: false,
+      changesWriter: false,
+    },
     reader: { flag: 'CALIBRATION_READ_STORE', granted: false, requires: 'shadow_match_after_authorized_human_copy' },
     writer: { flag: 'CALIBRATION_PG_WRITE', granted: false, requires: 'separate_authorization' },
   };
 }
 
-export function executeHumanCopy(_env?: NodeJS.ProcessEnv): never {
-  throw new Error('calibration relational: la copia humana no está autorizada.');
-}
+export { executeHumanCopy, humanCopyIsOpen, humanCopyProcedure, preflightHumanCopy } from './calibration-human-copy';
 
 export async function rehearseCalibrationCopy(
   archive: { read(path: string): Promise<string | null> },

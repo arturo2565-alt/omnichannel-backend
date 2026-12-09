@@ -35,7 +35,10 @@ import {
   operationalCalibrationRollback,
   calibrationChangeAuthorizations,
   executeHumanCopy,
+  humanCopyIsOpen,
+  humanCopyProcedure,
   planCalibrationSync,
+  preflightHumanCopy,
   rehearseCalibrationCopy,
   planHumanCopy,
   readRelationalDetail,
@@ -127,6 +130,7 @@ describe('arranque sin SQL de migración', () => {
     const names = [
       '001_calibration_schema.sql',
       '002_calibration_record_class.sql',
+      '003_calibration_copy_batch.sql',
       '001_calibration_schema_down.sql',
     ];
     for (const name of names) renameSync(join(__dirname, name), join(__dirname, `${name}.aside`));
@@ -535,6 +539,142 @@ describe('prototipo PostgreSQL con expedientes sintéticos', () => {
     await expect(dropCalibrationSchema(db, {})).rejects.toThrow(/ordinario/);
     const marker = await db.query(`SELECT id FROM public.cal052_crm_marker`) as Array<{ id: number }>;
     expect(marker).toEqual([{ id: 1 }]);
+  });
+
+  it('prepara la copia humana y la ensaya sin dejar expedientes reales', async () => {
+    const revision = 'a'.repeat(40);
+    let driftArmed = false;
+    let indexReads = 0;
+    const subjectId = 'AF-000064';
+    const caseBody = JSON.stringify({
+      case_id: subjectId,
+      status: 'human_verified',
+      source: { kind: 'autofix_human_quote', source_case_key: 'fuente-AF-000064' },
+      vehicle: { make: 'Volkswagen', model: 'Jetta', year: 2013 },
+      line_items: [{ line_id: 'L1', part: 'Puerta', treatment: 'repair_paint', price_mxn: 4500, validation: 'human_confirmed' }],
+      quoted_total_mxn: 4500,
+      photo_refs: ['IMG-000001'],
+      photo_archive_status: 'archived_private',
+      updated_at: '2026-03-01T00:00:00.000Z',
+    });
+    const files = new Map<string, string>([
+      ['data/index.json', JSON.stringify({ cases: { [subjectId]: `data/cases/${subjectId}.json` } })],
+      [`data/cases/${subjectId}.json`, caseBody],
+      ['data/repairs/index.json', JSON.stringify({ opportunities: {} })],
+      ['data/commercial/index.json', JSON.stringify({ opportunities: { pintura: { quote_ids: ['CQ-000008'] } } })],
+      ['data/commercial/quotes/CQ-000008.json', JSON.stringify({
+        quote_id: 'CQ-000008',
+        status: 'human_verified',
+        source: { source_case_key: 'fuente-CQ-000008' },
+        service: 'exterior_bath',
+        prices: { quoted: { amount_mxn: 1800, validation: 'human_confirmed' } },
+        updated_at: '2026-03-01T00:00:00.000Z',
+      })],
+      [`data/photos/${subjectId}/IMG-000001.json`, JSON.stringify({
+        content_sha256: 'e'.repeat(64),
+        asset_public_id: `pegazuz_calibration/${subjectId}/${'e'.repeat(32)}`,
+        storage_status: 'verified',
+      })],
+      [`data/annotations/severity/visual/${subjectId}/index.json`, JSON.stringify({
+        items: [{
+          annotation_id: 'SV-000001',
+          level: 'fuerte',
+          viability: 'repairable',
+          status: 'validated',
+          actor_key: 'owner-key',
+          part: 'Puerta',
+          treatment: 'repair_paint',
+        }],
+      })],
+      ['data/annotations/color/commercial/CQ-000008/index.json', JSON.stringify({
+        items: [{ annotation_id: 'CL-000001', exterior_color: 'blanco', status: 'validated', actor_key: 'owner-key' }],
+      })],
+    ]);
+    let writes = 0;
+    const source = {
+      async read(path: string) {
+        if (driftArmed && path === 'data/index.json') {
+          indexReads += 1;
+          if (indexReads > 1) {
+            return JSON.stringify({
+              cases: {
+                [subjectId]: `data/cases/${subjectId}.json`,
+                'AF-000065': 'data/cases/AF-000065.json',
+              },
+            });
+          }
+        }
+        return files.get(path) ?? null;
+      },
+      async revision() {
+        return revision;
+      },
+      write() {
+        writes += 1;
+        throw new Error('github-write');
+      },
+    };
+    const openEnv = {
+      PEGAZUZ_ENV: 'staging',
+      CALIBRATION_PG_HUMAN_COPY: 'yes',
+      CALIBRATION_HUMAN_COPY_CONFIRMED: 'github-readonly',
+      CALIBRATION_READ_STORE: 'github',
+      CALIBRATION_WRITE_STORE: 'github',
+      DB_SYNCHRONIZE: 'false',
+      RAILWAY_ENVIRONMENT_NAME: 'staging',
+      RAILWAY_SERVICE_NAME: 'pegazuz-backend-staging',
+    };
+    expect(humanCopyIsOpen({})).toBe(false);
+    expect(humanCopyIsOpen(openEnv)).toBe(true);
+    expect(humanCopyProcedure()).toMatchObject({ source: 'github-readonly', changesReader: false, changesWriter: false });
+    expect(resolveCalibrationStores(openEnv)).toEqual({ read: 'github', write: 'github' });
+    const readable = { read: source.read, revision: source.revision };
+    const plan = await preflightHumanCopy(readable, db);
+    expect(plan.execute).toBe(false);
+    expect(plan.cases).toEqual({ af: 1, rq: 0, cq: 1 });
+    expect(plan.postgresHuman).toBe(0);
+    expect(plan.expectedPhotographs).toBe(1);
+    expect(plan.operations.transactions).toBe(2);
+    expect(plan.revision).toBe(revision);
+    expect(() => executeHumanCopy(openEnv, source, db)).toThrow(/solo lectura/);
+    await transaction(async (sql) => {
+      const first = await executeHumanCopy(openEnv, readable, sql);
+      expect(first.equivalent).toBe(false);
+      expect(first.copyComplete).toBe(true);
+      expect(first.created).toEqual(['AF-000064', 'CQ-000008']);
+      expect(first.githubWrites).toBe(0);
+      expect(first.readStore).toBe('github');
+      const detail = await readRelationalDetail(sql, subjectId, 'human');
+      expect(detail).toMatchObject({ sourceCaseKey: 'fuente-AF-000064', lines: 1, photos: 1, annotations: 2 });
+      const price = await sql.query(
+        `SELECT price_mxn, treatment, provenance FROM calibration.line_item WHERE subject_id = $1`,
+        [subjectId],
+      ) as Array<{ price_mxn: number; treatment: string; provenance: string }>;
+      expect(price).toEqual([{ price_mxn: 4500, treatment: 'repair_paint', provenance: 'human_quote' }]);
+      expect((await readRelationalPage(sql, { limit: 20, audience: 'synthetic' })).ids.includes(subjectId)).toBe(false);
+      expect((await readRelationalPage(sql, { limit: 20 })).ids.slice().sort()).toEqual(['AF-000064', 'CQ-000008']);
+      const second = await executeHumanCopy(openEnv, readable, sql);
+      expect(second.alreadyPresent).toEqual(['AF-000064', 'CQ-000008']);
+      files.set(`data/cases/${subjectId}.json`, caseBody.replace('4500', '4501'));
+      const conflicted = await executeHumanCopy(openEnv, readable, sql);
+      expect(conflicted.conflicts).toContain(subjectId);
+      files.set(`data/cases/${subjectId}.json`, caseBody);
+      driftArmed = true;
+      indexReads = 0;
+      const drifted = await executeHumanCopy(openEnv, readable, sql);
+      expect(drifted.drift).toBe(true);
+      expect(drifted.arrived).toContain('AF-000065');
+      expect(drifted.equivalent).toBe(false);
+      expect(drifted.copyComplete).toBe(false);
+      throw new Error('rollback-human-copy');
+    }).catch((err: Error) => {
+      if (!/rollback-human-copy/.test(err.message)) throw err;
+    });
+    expect(writes).toBe(0);
+    expect((await readRelationalSummary(db)).caseCount).toBe(0);
+    const script = readFileSync(join(process.cwd(), 'scripts/calibration-human-preflight.mjs'), 'utf8');
+    expect(script).not.toContain('executeHumanCopy(');
+    expect(script).toContain("argv[2] !== 'plan'");
   });
 
   it('mide resumen, página, búsqueda, detalle y alta frente al lector de GitHub', async () => {
