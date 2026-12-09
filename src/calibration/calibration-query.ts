@@ -7,6 +7,22 @@ import { paintScopeSubjectPath, presentPaintScope, type PaintScopeView } from '.
 import { interventionSubjectPath, presentPartIntervention, type InterventionView } from './part-intervention';
 import type { PaintCategory } from './paint-scope';
 import { presentVehicle, type VehiclePresentation } from './vehicle-presentation';
+import {
+  COMMERCIAL_PRESENTATION_PATH,
+  PRESENTATION_BYTE_LIMIT,
+  REPAIR_PRESENTATION_PATH,
+  VISUAL_PRESENTATION_PATH,
+  canonicalCommercial,
+  canonicalRepairs,
+  canonicalVisual,
+  parseCommercialPresentation,
+  parseRepairPresentation,
+  parseVisualPresentation,
+  presentationCovers,
+  type CommercialPresentationCard,
+  type RepairPresentationCard,
+  type VisualPresentationCard,
+} from './presentation-index';
 
 export { calibrationQueryAccess } from './calibration-access';
 
@@ -98,7 +114,10 @@ export function calibrationPathAllowed(path: string): boolean {
     || /^data\/annotations\/intervention\/visual\/AF-\d{6}\/index\.json$/.test(path)
     || /^data\/annotations\/intervention\/repairs\/RQ-\d{6}\/index\.json$/.test(path)
     || /^data\/annotations\/internal-damage\/visual\/AF-\d{6}\/index\.json$/.test(path)
-    || /^data\/annotations\/internal-damage\/repairs\/RQ-\d{6}\/index\.json$/.test(path);
+    || /^data\/annotations\/internal-damage\/repairs\/RQ-\d{6}\/index\.json$/.test(path)
+    || path === VISUAL_PRESENTATION_PATH
+    || path === REPAIR_PRESENTATION_PATH
+    || path === COMMERCIAL_PRESENTATION_PATH;
 }
 
 export async function readCalibrationSummary(archive: CalibrationArchive) {
@@ -108,13 +127,21 @@ export async function readCalibrationSummary(archive: CalibrationArchive) {
   const catalog = await readEvidenceCatalog(archive);
   let pending = 0;
   let photos = verifiedEvidenceCount(catalog);
-  for (const id of newestWindow(visual.ids)) {
-    const record = await readCaseRecord(archive, id, 'card');
-    if (!record) continue;
-    if (record.archiveStatus === 'pending_private_archive') pending += 1;
-    if (record.archiveStatus === 'archived_private') photos += record.photoCount;
+  const cards = await visualCardsIfComplete(archive, visual.ids);
+  const evidenceTruncated = cards ? false : visual.ids.length > CALIBRATION_QUERY_SCAN_LIMIT;
+  if (cards) {
+    for (const card of Object.values(cards)) {
+      if (card.archiveStatus === 'pending_private_archive') pending += 1;
+      if (card.archiveStatus === 'archived_private') photos += card.photoCount;
+    }
+  } else {
+    for (const id of newestWindow(visual.ids)) {
+      const record = await readCaseRecord(archive, id, 'card');
+      if (!record) continue;
+      if (record.archiveStatus === 'pending_private_archive') pending += 1;
+      if (record.archiveStatus === 'archived_private') photos += record.photoCount;
+    }
   }
-  const evidenceTruncated = visual.ids.length > CALIBRATION_QUERY_SCAN_LIMIT;
   return {
     repairs: {
       recordCount: visual.ids.length + repairs.opportunityCount,
@@ -155,9 +182,10 @@ export async function listCalibrationCases(archive: CalibrationArchive, query: Q
 
 export async function readCalibrationCase(archive: CalibrationArchive, caseId: string) {
   if (!CASE_ID.test(caseId)) throw new CalibrationQueryError('invalid');
+  const notes = readAnnotationBundle(archive, caseId);
   const record = await readCaseRecord(archive, caseId);
   if (!record) throw new CalibrationQueryError('missing');
-  return withoutRecordedAt(await withInternalDamage(archive, await withIntervention(archive, await withColorAnnotation(archive, await withLineSeverity(archive, record, caseId), caseId), caseId), caseId));
+  return withoutRecordedAt(applyCaseAnnotations(record, caseId, await notes));
 }
 
 export async function listCalibrationOpportunities(archive: CalibrationArchive, query: QueryList) {
@@ -179,6 +207,33 @@ export async function listCalibrationOpportunities(archive: CalibrationArchive, 
     currentColor: string | null;
     paintScope: PaintScopeView | null;
   }[] = [];
+  const commercialCards = await commercialCardsIfComplete(archive, headIds(commercial.allRows));
+  if (commercialCards) {
+    for (const row of commercial.allRows) {
+      const headId = row.quoteIds[row.quoteIds.length - 1];
+      const card = headId ? commercialCards[headId] : undefined;
+      if (!card) continue;
+      if (service && card.service !== service) continue;
+      if (paintCategory && card.paintCategory !== paintCategory) continue;
+      const presentation = presentVehicle({ make: card.make, model: card.model, year: card.year });
+      if (!matchesQuery(page.q, [headId, card.opportunityKey, card.make, presentation.make, card.model, card.year, card.service])) continue;
+      records.push({
+        headQuoteId: headId,
+        opportunityKey: card.opportunityKey,
+        revisionCount: card.revisionCount,
+        service: card.service,
+        integrity: card.integrity,
+        make: card.make,
+        model: card.model,
+        year: card.year,
+        presentation,
+        quotedMxn: card.quotedMxn,
+        currentColor: card.currentColor,
+        paintScope: card.paintScope as PaintScopeView | null,
+      });
+    }
+    return paginate(records, page, false);
+  }
   for (const row of commercial.rows.slice(0, CALIBRATION_QUERY_SCAN_LIMIT)) {
     const detail = await readOpportunity(archive, row);
     if (!detail) continue;
@@ -228,6 +283,29 @@ export async function listCalibrationRepairs(archive: CalibrationArchive, query:
     evidence: 'text_only';
     photoStatus: 'not_provided';
   }[] = [];
+  const repairCards = await repairCardsIfComplete(archive, headIds(repairs.allRows));
+  if (repairCards) {
+    for (const row of repairs.allRows) {
+      const headId = row.quoteIds[row.quoteIds.length - 1];
+      const card = headId ? repairCards[headId] : undefined;
+      if (!card) continue;
+      const presentation = presentVehicle({ make: card.make, model: card.model, year: card.year });
+      if (!matchesQuery(page.q, [headId, card.make, presentation.make, card.model, card.year, ...card.parts])) continue;
+      records.push({
+        headQuoteId: headId,
+        revisionCount: card.revisionCount,
+        integrity: card.integrity,
+        make: card.make,
+        model: card.model,
+        year: card.year,
+        presentation,
+        quotedMxn: card.quotedTotalMxn,
+        evidence: 'text_only',
+        photoStatus: 'not_provided',
+      });
+    }
+    return paginate(records, page, false);
+  }
   for (const row of repairs.rows.slice(0, CALIBRATION_QUERY_SCAN_LIMIT)) {
     const detail = await readRepairOpportunity(archive, row);
     if (!detail) continue;
@@ -263,6 +341,47 @@ export async function listCalibrationRepairWork(archive: CalibrationArchive, que
   const repairs = await readRepairIndex(archive);
   const catalog = await readEvidenceCatalog(archive);
   const records: RepairWorkItem[] = [];
+  const visualCards = await visualCardsIfComplete(archive, visual.ids);
+  const repairCards = await repairCardsIfComplete(archive, headIds(repairs.allRows));
+  if (visualCards && repairCards) {
+    for (const [id, card] of Object.entries(visualCards)) {
+      const evidence = caseEvidence(card.archiveStatus);
+      if (evidenceFilter && evidence !== evidenceFilter) continue;
+      if (!matchesQuery(page.q, [id, card.make, card.model, card.year])) continue;
+      records.push({
+        contract: 'visual',
+        id,
+        evidence,
+        integrity: card.integrity,
+        make: card.make,
+        model: card.model,
+        year: card.year,
+        quotedTotalMxn: card.quotedTotalMxn,
+        recordedAt: card.recordedAt,
+      });
+    }
+    for (const [id, card] of Object.entries(repairCards)) {
+      const evidence = catalogEvidence(catalog.repairs[id]);
+      if (evidenceFilter && evidence !== evidenceFilter) continue;
+      const presentation = presentVehicle({ make: card.make, model: card.model, year: card.year });
+      if (!matchesQuery(page.q, [id, card.make, presentation.make, card.model, card.year, ...card.parts])) continue;
+      records.push({
+        contract: 'repair',
+        id,
+        evidence,
+        integrity: card.integrity,
+        make: card.make,
+        model: card.model,
+        year: card.year,
+        presentation,
+        quotedMxn: card.quotedTotalMxn,
+        revisionCount: card.revisionCount,
+        recordedAt: card.recordedAt,
+      });
+    }
+    records.sort(compareRepairWork);
+    return paginate(records.map(withoutRecordedAt), page, false);
+  }
   for (const id of newestWindow(visual.ids)) {
     const record = await readCaseRecord(archive, id, 'card');
     if (!record) continue;
@@ -327,9 +446,20 @@ export async function readCalibrationRepair(archive: CalibrationArchive, quoteId
   if (!detail) throw new CalibrationQueryError('missing');
   return {
     ...detail,
-    revisions: await Promise.all(detail.revisions.map(async (revision) => (
-      withoutRecordedAt(await withInternalDamage(archive, await withIntervention(archive, await withColorAnnotation(archive, await withLineSeverity(archive, revision, revision.id), revision.id), revision.id), revision.id))
-    ))),
+    revisions: await Promise.all(detail.revisions.map(async (revision) => {
+      const [severity, color, intervention, damage] = await Promise.all([
+        withLineSeverity(archive, revision, revision.id),
+        withColorAnnotation(archive, revision, revision.id),
+        withIntervention(archive, revision, revision.id),
+        withInternalDamage(archive, revision, revision.id),
+      ]);
+      return withoutRecordedAt({
+        ...severity,
+        colorAnnotation: color.colorAnnotation,
+        intervention: intervention.intervention,
+        internalDamage: damage.internalDamage,
+      });
+    })),
   };
 }
 
@@ -396,9 +526,13 @@ export async function readCalibrationQuote(archive: CalibrationArchive, quoteId:
   if (!detail) throw new CalibrationQueryError('missing');
   return {
     ...detail,
-    revisions: await Promise.all(detail.revisions.map(async (revision) => (
-      withPaintScope(archive, await withColorAnnotation(archive, revision, revision.id), revision.id)
-    ))),
+    revisions: await Promise.all(detail.revisions.map(async (revision) => {
+      const [color, scoped] = await Promise.all([
+        withColorAnnotation(archive, revision, revision.id),
+        withPaintScope(archive, revision, revision.id),
+      ]);
+      return { ...color, paintScope: scoped.paintScope };
+    })),
   };
 }
 
@@ -517,6 +651,65 @@ async function withColorAnnotation<T>(archive: CalibrationArchive, record: T, su
   return { ...record, colorAnnotation };
 }
 
+async function readAnnotationBundle(archive: CalibrationArchive, subjectId: string): Promise<{
+  severity: string | null;
+  color: string | null;
+  intervention: string | null;
+  damage: string | null;
+}> {
+  const [severity, color, intervention, damage] = await Promise.all([
+    readAnnotationText(archive, severitySubjectPath(subjectId)),
+    readAnnotationText(archive, colorSubjectPath(subjectId)),
+    readAnnotationText(archive, interventionSubjectPath(subjectId)),
+    readAnnotationText(archive, internalDamageSubjectPath(subjectId)),
+  ]);
+  return { severity, color, intervention, damage };
+}
+
+async function readAnnotationText(archive: CalibrationArchive, path: string): Promise<string | null> {
+  try {
+    return await readText(archive, path);
+  } catch {
+    return null;
+  }
+}
+
+function applyCaseAnnotations<T extends { lines: Array<{ lineId: string | null }> }>(
+  record: T,
+  subjectId: string,
+  notes: { severity: string | null; color: string | null; intervention: string | null; damage: string | null },
+) {
+  const severityNotes = safely(() => (notes.severity ? presentSeverityIndex(notes.severity, subjectId) : []), []);
+  const anchors = new Set<string>();
+  return {
+    ...record,
+    lines: record.lines.map((line) => {
+      const zoneId = severityZoneForLine(line);
+      const anchor = zoneId != null && !anchors.has(zoneId);
+      if (zoneId && anchor) anchors.add(zoneId);
+      return {
+        ...line,
+        severityZone: zoneId,
+        severityAnchor: anchor,
+        severityAnnotation: zoneId ? severityNotes.find((item) => item.zoneId === zoneId) ?? null : null,
+      };
+    }),
+    colorAnnotation: safely(() => (notes.color ? presentColorIndex(notes.color, subjectId)[0] ?? null : null), null),
+    intervention: safely(() => (notes.intervention ? presentPartIntervention(notes.intervention, subjectId) : null), null),
+    internalDamage: subjectId.startsWith('AF-') || subjectId.startsWith('RQ-')
+      ? safely(() => presentInternalDamage(notes.damage, subjectId), unspecifiedInternalDamage())
+      : unspecifiedInternalDamage(),
+  };
+}
+
+function safely<T>(read: () => T, fallback: T): T {
+  try {
+    return read();
+  } catch {
+    return fallback;
+  }
+}
+
 async function withLineSeverity<T extends { lines: Array<{ lineId: string | null }> }>(
   archive: CalibrationArchive,
   record: T,
@@ -544,6 +737,149 @@ async function withLineSeverity<T extends { lines: Array<{ lineId: string | null
       };
     }),
   };
+}
+
+export async function capturePresentationIndex(archive: CalibrationArchive): Promise<{
+  visual: { document: string | null; complete: boolean; missing: string[] };
+  repairs: { document: string | null; complete: boolean; missing: string[] };
+  commercial: { document: string | null; complete: boolean; missing: string[] };
+}> {
+  const visual = await readVisualIndex(archive);
+  const repairs = await readRepairIndex(archive);
+  const commercial = await readCommercialIndex(archive);
+  const visualCards: Record<string, VisualPresentationCard> = {};
+  const visualMissing: string[] = [];
+  for (const id of visual.ids) {
+    const record = await readCaseRecord(archive, id, 'card');
+    if (!record) {
+      visualMissing.push(id);
+      continue;
+    }
+    visualCards[id] = {
+      make: record.make,
+      model: record.model,
+      year: record.year,
+      archiveStatus: record.archiveStatus,
+      integrity: record.integrity,
+      quotedTotalMxn: record.quotedTotalMxn,
+      photoCount: record.photoCount,
+      lineCount: record.lineCount,
+      recordedAt: record.recordedAt,
+    };
+  }
+  const repairCards: Record<string, RepairPresentationCard> = {};
+  const repairMissing: string[] = [];
+  for (const row of repairs.allRows) {
+    const detail = await readRepairOpportunity(archive, row);
+    const headId = row.quoteIds[row.quoteIds.length - 1];
+    const head = detail?.revisions[detail.revisions.length - 1];
+    if (!detail || !head || !headId) {
+      if (headId) repairMissing.push(headId);
+      continue;
+    }
+    repairCards[headId] = {
+      make: head.make,
+      model: head.model,
+      year: head.year,
+      quotedTotalMxn: head.quotedTotalMxn,
+      revisionCount: detail.revisions.length,
+      integrity: detail.integrity,
+      recordedAt: head.recordedAt,
+      parts: head.lines.map((line) => line.part),
+    };
+  }
+  const commercialCards: Record<string, CommercialPresentationCard> = {};
+  const commercialMissing: string[] = [];
+  for (const row of commercial.allRows) {
+    const detail = await readOpportunity(archive, row);
+    const headId = row.quoteIds[row.quoteIds.length - 1];
+    const head = detail?.revisions[detail.revisions.length - 1];
+    if (!detail || !head || !headId) {
+      if (headId) commercialMissing.push(headId);
+      continue;
+    }
+    const paintScope = await readPaintScopeView(archive, head.id);
+    commercialCards[headId] = {
+      opportunityKey: detail.opportunityKey,
+      make: head.make,
+      model: head.model,
+      year: head.year,
+      service: detail.service,
+      quotedMxn: head.quotedMxn,
+      currentColor: head.currentColor,
+      revisionCount: detail.revisions.length,
+      integrity: detail.integrity === 'complete' ? 'complete' : 'incomplete',
+      recordedAt: '',
+      paintCategory: paintScope?.category ?? null,
+      paintScope: paintScope ? { ...paintScope } : null,
+    };
+  }
+  return {
+    visual: finishCollection(visualCards, visualMissing, canonicalVisual),
+    repairs: finishCollection(repairCards, repairMissing, canonicalRepairs),
+    commercial: finishCollection(commercialCards, commercialMissing, canonicalCommercial),
+  };
+}
+
+function finishCollection<T>(
+  cards: Record<string, T>,
+  missing: string[],
+  canonical: (cards: Record<string, T>) => string,
+): { document: string | null; complete: boolean; missing: string[] } {
+  const complete = missing.length === 0;
+  return { document: complete ? canonical(cards) : null, complete, missing };
+}
+
+function headIds(rows: Array<{ quoteIds: string[] }>): string[] {
+  return rows.flatMap((row) => {
+    const head = row.quoteIds[row.quoteIds.length - 1];
+    return head ? [head] : [];
+  });
+}
+
+async function visualCardsIfComplete(
+  archive: CalibrationArchive,
+  ids: readonly string[],
+): Promise<Record<string, VisualPresentationCard> | null> {
+  return cardsIfComplete(archive, VISUAL_PRESENTATION_PATH, ids, parseVisualPresentation);
+}
+
+async function repairCardsIfComplete(
+  archive: CalibrationArchive,
+  ids: readonly string[],
+): Promise<Record<string, RepairPresentationCard> | null> {
+  return cardsIfComplete(archive, REPAIR_PRESENTATION_PATH, ids, parseRepairPresentation);
+}
+
+async function commercialCardsIfComplete(
+  archive: CalibrationArchive,
+  ids: readonly string[],
+): Promise<Record<string, CommercialPresentationCard> | null> {
+  return cardsIfComplete(archive, COMMERCIAL_PRESENTATION_PATH, ids, parseCommercialPresentation);
+}
+
+async function cardsIfComplete<T>(
+  archive: CalibrationArchive,
+  path: string,
+  ids: readonly string[],
+  parse: (text: string) => { cards: Record<string, T> } | null,
+): Promise<Record<string, T> | null> {
+  const text = await readPresentationText(archive, path);
+  if (text == null) return presentationCovers(null, ids) ? {} : null;
+  const parsed = parse(text);
+  if (!parsed || !presentationCovers(parsed.cards, ids)) return null;
+  return parsed.cards;
+}
+
+async function readPresentationText(archive: CalibrationArchive, path: string): Promise<string | null> {
+  if (!calibrationPathAllowed(path)) return null;
+  try {
+    const text = await archive.read(path);
+    if (text == null || text.length > PRESENTATION_BYTE_LIMIT) return null;
+    return text;
+  } catch {
+    return null;
+  }
 }
 
 async function readText(archive: CalibrationArchive, path: string): Promise<string | null> {

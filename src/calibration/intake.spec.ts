@@ -233,6 +233,8 @@ describe('CAL-033 ingreso humano', () => {
     expect(recorded.recordId).toMatch(/^AF-/);
     expect(recorded.photoArchive).toBe('archivado');
     expect(recorded.externalCalls.model).toBe(0);
+    expect(recorded.externalCalls.github).toBeGreaterThan(0);
+    expect(recorded.externalCalls.cloudinary).toBeGreaterThan(0);
     expect(recorded.timings.writeMs).toBeGreaterThanOrEqual(0);
     const stored = [...route.github.files.values()].map((file) => file.text).join('\n');
     expect(stored).toContain('"price_mxn": 3800');

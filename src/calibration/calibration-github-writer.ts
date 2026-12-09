@@ -5,6 +5,14 @@
  * not open a route or embed a credential.
  */
 import { clearCalibrationReadCache } from './calibration-read-cache';
+import {
+  COMMERCIAL_PRESENTATION_PATH,
+  REPAIR_PRESENTATION_PATH,
+  VISUAL_PRESENTATION_PATH,
+  canonicalVisual,
+  parseVisualPresentation,
+  type VisualPresentationCard,
+} from './presentation-index';
 
 export type CalibrationCaseInput = {
   case_id: string;
@@ -266,6 +274,44 @@ export class CalibrationGithubWriter {
       `cal: verify photos ${input.caseId}`,
       caseFile.sha,
     );
+  }
+
+  /**
+   * Actualiza solo el índice derivado. Si el archivo no existe o no se puede
+   * leer, no crea una vista parcial. El lector vuelve al recorrido completo.
+   */
+  async noteVisualCard(caseId: string, card: VisualPresentationCard): Promise<void> {
+    if (!CASE_PATTERN.test(caseId)) return;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const existing = await this.read(VISUAL_PRESENTATION_PATH);
+      if (!existing) return;
+      const parsed = parseVisualPresentation(existing.content);
+      if (!parsed) return;
+      parsed.cards[caseId] = card;
+      const next = canonicalVisual(parsed.cards);
+      if (next === existing.content) return;
+      try {
+        await this.save(VISUAL_PRESENTATION_PATH, next, `cal: present ${caseId}`, existing.sha);
+        return;
+      } catch (err) {
+        if (attempt === 0 && err instanceof CalibrationWriteError && err.kind === 'occupied') continue;
+        throw err;
+      }
+    }
+  }
+
+  async savePresentation(path: string, document: string): Promise<'unchanged' | 'written'> {
+    if (
+      path !== VISUAL_PRESENTATION_PATH
+      && path !== REPAIR_PRESENTATION_PATH
+      && path !== COMMERCIAL_PRESENTATION_PATH
+    ) {
+      throw new CalibrationConflictError('Presentation path is not writable');
+    }
+    const existing = await this.read(path);
+    if (existing && existing.content === document) return 'unchanged';
+    await this.save(path, document, 'cal: presentation index', existing?.sha);
+    return 'written';
   }
 
   private async read(path: string): Promise<GithubFile | null> {

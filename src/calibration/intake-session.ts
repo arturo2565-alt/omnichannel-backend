@@ -198,17 +198,20 @@ export async function registerHumanIntake(
   const calls = { ...prepared.calls };
   let uploadMs = 0;
   let writeMs = 0;
-  const transport = deps.transport
-    ? (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-      calls.github += 1;
-      const mark = Date.now();
-      try {
-        return await deps.transport!(input, init);
-      } finally {
-        writeMs += Date.now() - mark;
-      }
-    }) as typeof fetch
-    : undefined;
+  const baseTransport = deps.transport ?? fetch;
+  const transport = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const cloudinary = classifyIntakeHost(intakeRequestHref(input)) === 'cloudinary';
+    if (cloudinary) calls.cloudinary += 1;
+    else calls.github += 1;
+    const mark = Date.now();
+    try {
+      return await baseTransport(input, init);
+    } finally {
+      const elapsed = Date.now() - mark;
+      if (cloudinary) uploadMs += elapsed;
+      else writeMs += elapsed;
+    }
+  }) as typeof fetch;
   const photos = deps.photos
     ? {
       async store(input: Parameters<CalibrationPhotoStore['store']>[0]) {
@@ -851,6 +854,16 @@ async function persistInternalDamage(
   } catch {
     return;
   }
+}
+
+export function classifyIntakeHost(href: string): 'cloudinary' | 'github' {
+  return href.includes('cloudinary.com') ? 'cloudinary' : 'github';
+}
+
+function intakeRequestHref(input: Parameters<typeof fetch>[0]): string {
+  if (typeof input === 'string') return input;
+  if (input instanceof URL) return input.href;
+  return input.url;
 }
 
 function decodePhotos(value: unknown): Buffer[] {

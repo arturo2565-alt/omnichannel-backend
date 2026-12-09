@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Get,
   Header,
+  Logger,
   NotFoundException,
   Param,
   Query,
@@ -35,6 +36,7 @@ import {
   type QueryList,
 } from './calibration-query';
 import { liveCalibrationArchive } from './calibration-query-source';
+import { measureCalibrationRead, publicCalibrationSpan } from './calibration-read-meter';
 
 export class CalibrationQueryService {
   constructor(private readonly archive?: CalibrationArchive) {}
@@ -52,21 +54,23 @@ export class CalibrationQueryService {
 @Controller('api/calibration')
 @UseGuards(JwtAuthGuard)
 export class CalibrationQueryController {
+  private readonly logger = new Logger('CalibrationQuery');
+
   constructor(private readonly archive: CalibrationQueryService) {}
 
   @Get('summary')
   summary(@CurrentUser() user: AuthenticatedUser) {
-    return this.run(user, (archive) => readCalibrationSummary(archive));
+    return this.run(user, 'summary', (archive) => readCalibrationSummary(archive));
   }
 
   @Get('cases')
   cases(@CurrentUser() user: AuthenticatedUser, @Query() query: QueryList) {
-    return this.run(user, (archive) => listCalibrationCases(archive, query));
+    return this.run(user, 'cases', (archive) => listCalibrationCases(archive, query));
   }
 
   @Get('cases/:caseId')
   caseDetail(@CurrentUser() user: AuthenticatedUser, @Param('caseId') caseId: string) {
-    return this.run(user, (archive) => readCalibrationCase(archive, caseId));
+    return this.run(user, 'case', (archive) => readCalibrationCase(archive, caseId));
   }
 
   @Get('cases/:caseId/photos/:photoId')
@@ -77,23 +81,23 @@ export class CalibrationQueryController {
     @Param('caseId') caseId: string,
     @Param('photoId') photoId: string,
   ): Promise<StreamableFile> {
-    const image = await this.run(user, (archive) => readCalibrationPhoto(archive, caseId, photoId));
+    const image = await this.run(user, 'photo', (archive) => readCalibrationPhoto(archive, caseId, photoId));
     return new StreamableFile(image.bytes, { type: image.mime, disposition: 'inline' });
   }
 
   @Get('opportunities')
   opportunities(@CurrentUser() user: AuthenticatedUser, @Query() query: QueryList) {
-    return this.run(user, (archive) => listCalibrationOpportunities(archive, query));
+    return this.run(user, 'opportunities', (archive) => listCalibrationOpportunities(archive, query));
   }
 
   @Get('quotes/:quoteId')
   quote(@CurrentUser() user: AuthenticatedUser, @Param('quoteId') quoteId: string) {
-    return this.run(user, (archive) => readCalibrationQuote(archive, quoteId));
+    return this.run(user, 'quote', (archive) => readCalibrationQuote(archive, quoteId));
   }
 
   @Get('quotes/:quoteId/evidence')
   quoteEvidence(@CurrentUser() user: AuthenticatedUser, @Param('quoteId') quoteId: string) {
-    return this.run(user, (archive) => listCalibrationEvidence(archive, quoteId));
+    return this.run(user, 'evidence', (archive) => listCalibrationEvidence(archive, quoteId));
   }
 
   @Get('quotes/:quoteId/evidence/:evidenceId')
@@ -104,18 +108,18 @@ export class CalibrationQueryController {
     @Param('quoteId') quoteId: string,
     @Param('evidenceId') evidenceId: string,
   ): Promise<StreamableFile> {
-    const image = await this.run(user, (archive) => readCalibrationEvidence(archive, quoteId, evidenceId));
+    const image = await this.run(user, 'evidence-photo', (archive) => readCalibrationEvidence(archive, quoteId, evidenceId));
     return new StreamableFile(image.bytes, { type: image.mime, disposition: 'inline' });
   }
 
   @Get('repairs')
   repairs(@CurrentUser() user: AuthenticatedUser, @Query() query: QueryList) {
-    return this.run(user, (archive) => listCalibrationRepairs(archive, query));
+    return this.run(user, 'repairs', (archive) => listCalibrationRepairs(archive, query));
   }
 
   @Get('repair-work')
   repairWork(@CurrentUser() user: AuthenticatedUser, @Query() query: QueryList) {
-    return this.run(user, (archive) => listCalibrationRepairWork(archive, query));
+    return this.run(user, 'repair-work', (archive) => listCalibrationRepairWork(archive, query));
   }
 
   @Get('severity')
@@ -126,17 +130,17 @@ export class CalibrationQueryController {
     validation?: string;
     evidence?: string;
   }) {
-    return this.run(user, (archive) => listCalibrationSeverity(archive, query));
+    return this.run(user, 'severity', (archive) => listCalibrationSeverity(archive, query));
   }
 
   @Get('repairs/:quoteId')
   repair(@CurrentUser() user: AuthenticatedUser, @Param('quoteId') quoteId: string) {
-    return this.run(user, (archive) => readCalibrationRepair(archive, quoteId));
+    return this.run(user, 'repair', (archive) => readCalibrationRepair(archive, quoteId));
   }
 
   @Get('repairs/:quoteId/evidence')
   repairEvidence(@CurrentUser() user: AuthenticatedUser, @Param('quoteId') quoteId: string) {
-    return this.run(user, (archive) => listCalibrationEvidence(archive, quoteId));
+    return this.run(user, 'evidence', (archive) => listCalibrationEvidence(archive, quoteId));
   }
 
   @Get('repairs/:quoteId/evidence/:evidenceId')
@@ -147,16 +151,24 @@ export class CalibrationQueryController {
     @Param('quoteId') quoteId: string,
     @Param('evidenceId') evidenceId: string,
   ): Promise<StreamableFile> {
-    const image = await this.run(user, (archive) => readCalibrationEvidence(archive, quoteId, evidenceId));
+    const image = await this.run(user, 'evidence-photo', (archive) => readCalibrationEvidence(archive, quoteId, evidenceId));
     return new StreamableFile(image.bytes, { type: image.mime, disposition: 'inline' });
   }
 
-  private async run<T>(user: AuthenticatedUser, work: (archive: CalibrationArchive) => Promise<T>): Promise<T> {
+  private async run<T>(user: AuthenticatedUser, endpoint: string, work: (archive: CalibrationArchive) => Promise<T>): Promise<T> {
+    const started = Date.now();
     try {
       const access = calibrationQueryAccess(process.env, user);
       if (access === 'hidden') throw new CalibrationQueryError('hidden');
       if (access === 'forbidden') throw new CalibrationQueryError('forbidden');
-      return await work(this.archive.open(process.env));
+      const measured = await measureCalibrationRead(() => work(this.archive.open(process.env)));
+      this.logger.log(JSON.stringify({
+        event: 'calibration_read',
+        endpoint,
+        totalMs: Date.now() - started,
+        ...publicCalibrationSpan(measured.span),
+      }));
+      return measured.result;
     } catch (err) {
       if (err instanceof CalibrationQueryError) {
         if (err.code === 'hidden' || err.code === 'missing') throw new NotFoundException();

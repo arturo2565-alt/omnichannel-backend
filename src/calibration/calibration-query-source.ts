@@ -2,6 +2,7 @@ import { createHash, createSign } from 'node:crypto';
 import { v2 as cloudinary } from 'cloudinary';
 import { readGithubAppConfig } from './calibration-github-app';
 import { readCalibrationCached } from './calibration-read-cache';
+import { noteGithubBytes, noteGithubHttp, noteGithubQueued, notePhotoFetch } from './calibration-read-meter';
 import {
   calibrationPathAllowed,
   type CalibrationArchive,
@@ -45,7 +46,9 @@ export class CalibrationQueryGithub implements Pick<CalibrationArchive, 'read'> 
 
   async read(path: string): Promise<string | null> {
     if (!calibrationPathAllowed(path)) throw new Error('Calibration path is not readable');
+    const queued = Date.now();
     await acquireReadLane();
+    noteGithubQueued(Date.now() - queued);
     try {
       return await this.load(path);
     } finally {
@@ -60,11 +63,14 @@ export class CalibrationQueryGithub implements Pick<CalibrationArchive, 'read'> 
     if (!response.ok) throw new Error('Calibration archive could not be read');
     const payload = await response.json() as { content?: unknown };
     if (typeof payload.content !== 'string') throw new Error('Calibration archive could not be read');
-    return Buffer.from(payload.content.replace(/\s/g, ''), 'base64').toString('utf8');
+    const text = Buffer.from(payload.content.replace(/\s/g, ''), 'base64').toString('utf8');
+    noteGithubBytes(text.length);
+    return text;
   }
 
   private async request(path: string): Promise<Response> {
-    return this.transport(
+    const started = Date.now();
+    const response = await this.transport(
       `https://api.github.com/repos/${REPOSITORY}/contents/${path}?ref=main`,
       {
         method: 'GET',
@@ -75,6 +81,8 @@ export class CalibrationQueryGithub implements Pick<CalibrationArchive, 'read'> 
         },
       },
     );
+    noteGithubHttp(path, Date.now() - started, 0);
+    return response;
   }
 }
 
@@ -97,6 +105,7 @@ async function mintCalibrationReadGrant(env: NodeJS.ProcessEnv, transport: typeo
   signer.update(unsigned);
   signer.end();
   const assertion = `${unsigned}.${signer.sign(config.privateKeyPem).toString('base64url')}`;
+  const tokenStarted = Date.now();
   const response = await transport(
     `https://api.github.com/app/installations/${config.installationId}/access_tokens`,
     {
@@ -113,6 +122,7 @@ async function mintCalibrationReadGrant(env: NodeJS.ProcessEnv, transport: typeo
       }),
     },
   );
+  noteGithubHttp('', Date.now() - tokenStarted, 0);
   if (!response.ok) throw new Error('Calibration archive could not be read');
   const grant = readGrant(await response.json());
   if (!grant) throw new Error('Calibration archive could not be read');
@@ -158,10 +168,13 @@ export async function fetchPrivatePhoto(
   if (!parsed.pathname.includes('/image/authenticated/')) {
     throw new Error('Calibration photo could not be read');
   }
+  const photoStarted = Date.now();
   const response = await transport(url, { method: 'GET' });
   if (!response.ok) throw new Error('Calibration photo could not be read');
   const bytes = Buffer.from(await response.arrayBuffer());
-  if (createHash('sha256').update(bytes).digest('hex') !== locator.sha256) {
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  notePhotoFetch(Date.now() - photoStarted, bytes.length);
+  if (digest !== locator.sha256) {
     throw new Error('Calibration photo could not be read');
   }
   return bytes;

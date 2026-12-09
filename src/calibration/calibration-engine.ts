@@ -11,6 +11,7 @@ import {
   CalibrationWriteError,
   type GitHubCaseWriteResult,
 } from './calibration-github-writer';
+import { type VisualPresentationCard } from './presentation-index';
 
 /**
  * CAL-006 orchestration. No HTTP route, no CanonicalQuoteV1, no live credential.
@@ -123,7 +124,9 @@ export type CalibrationRecordWriter = Pick<
   | 'readPhotoManifest'
   | 'saveVerifiedPhoto'
   | 'updateVerifiedPhotos'
->;
+> & {
+  noteVisualCard?(caseId: string, card: VisualPresentationCard): Promise<void>;
+};
 
 export class CalibrationEngine {
   private readonly policy: CalibrationRetryPolicy;
@@ -154,10 +157,11 @@ export class CalibrationEngine {
     const hold = options.holdPhotos === true;
     const uniqueImages = hold ? [] : dedupeImages(images);
     const written = await this.commitQuote(quote, hold || uniqueImages.length > 0);
-    if (hold || uniqueImages.length === 0 || written.photoArchiveStatus === 'archived_private') {
-      return written;
-    }
-    return this.archivePhotos(written, uniqueImages);
+    const finished = hold || uniqueImages.length === 0 || written.photoArchiveStatus === 'archived_private'
+      ? written
+      : await this.archivePhotos(written, uniqueImages);
+    await this.rememberVisual(quote, finished);
+    return finished;
   }
 
   /**
@@ -294,23 +298,35 @@ export class CalibrationEngine {
     if (!this.photos) {
       return { ...written, photoArchiveStatus: 'pending_private_archive', photoRefs: [], orphanPhotoRefs: [] };
     }
+    const prepared = images.map((bytes, index) => ({
+      bytes,
+      photoId: `IMG-${String(index + 1).padStart(6, '0')}`,
+      local: validateCalibrationImage(bytes),
+    }));
     const refs: string[] = [];
     try {
-      for (let index = 0; index < images.length; index += 1) {
-        const bytes = images[index]!;
-        const local = validateCalibrationImage(bytes);
-        const photoId = `IMG-${String(index + 1).padStart(6, '0')}`;
-        const prior = await this.writer.readPhotoManifest(written.caseId, photoId);
+      const priors = await Promise.all(prepared.map((item) => this.writer.readPhotoManifest(written.caseId, item.photoId)));
+      let prefetch: Promise<{ stored?: Awaited<ReturnType<CalibrationPhotoStore['store']>>; error?: unknown }> | null = null;
+      let prefetchAt = -1;
+      for (let index = 0; index < prepared.length; index += 1) {
+        const item = prepared[index]!;
+        const prior = priors[index];
         if (prior?.storage_status === 'verified') {
-          if (prior.content_sha256 !== local.sha256) {
+          if (prior.content_sha256 !== item.local.sha256) {
             throw new CalibrationConflictError('Photo id already stores different content');
           }
-          refs.push(photoId);
+          refs.push(item.photoId);
           continue;
         }
-        const stored = await this.photos.store({ caseId: written.caseId, bytes });
+        const loaded = prefetch && prefetchAt === index
+          ? await prefetch
+          : { stored: await this.photos.store({ caseId: written.caseId, bytes: item.bytes }) };
+        prefetch = null;
+        prefetchAt = -1;
+        if (loaded.error) throw loaded.error;
+        const stored = loaded.stored!;
         const asset = acceptedPrivateAsset(stored);
-        if (!stored.verified || stored.sha256 !== local.sha256 || !asset) {
+        if (!stored.verified || stored.sha256 !== item.local.sha256 || !asset) {
           return {
             ...written,
             photoArchiveStatus: 'pending_private_archive',
@@ -319,18 +335,27 @@ export class CalibrationEngine {
             ...(stored.failure ? { storageFailure: stored.failure } : {}),
           };
         }
+        const following = prepared[index + 1];
+        const followingPrior = following ? priors[index + 1] : null;
+        if (following && followingPrior?.storage_status !== 'verified') {
+          prefetchAt = index + 1;
+          prefetch = this.photos.store({ caseId: written.caseId, bytes: following.bytes }).then(
+            (stored) => ({ stored }),
+            (error: unknown) => ({ error }),
+          );
+        }
         await this.withTransientRetry(() => this.writer.saveVerifiedPhoto({
           schema_version: '1.0.0',
-          photo_id: photoId,
+          photo_id: item.photoId,
           case_id: written.caseId,
           storage_provider: 'cloudinary',
           storage_status: 'verified',
           asset_public_id: asset.assetPublicId,
           asset_version: asset.assetVersion,
           delivery_type: 'authenticated',
-          content_sha256: local.sha256,
-          mime_type: PHOTO_MIME[local.format],
-          size_bytes: bytes.length,
+          content_sha256: item.local.sha256,
+          mime_type: PHOTO_MIME[item.local.format],
+          size_bytes: item.bytes.length,
           width: null,
           height: null,
           linked_line_ids: [],
@@ -338,7 +363,7 @@ export class CalibrationEngine {
           // Operator-supplied bytes. This does not assert a camera original.
           source_kind: 'manual_import',
         }));
-        refs.push(photoId);
+        refs.push(item.photoId);
       }
       if (!refsMatchImages(refs, images.length)) {
         return {
@@ -368,6 +393,16 @@ export class CalibrationEngine {
         photoRefs: [],
         orphanPhotoRefs: refs,
       };
+    }
+  }
+
+  private async rememberVisual(quote: ValidatedHumanQuote, result: CalibrationRecordResult): Promise<void> {
+    const note = this.writer.noteVisualCard;
+    if (!note) return;
+    try {
+      await note(result.caseId, visualCardFromQuote(quote, result, this.clock()));
+    } catch {
+      return;
     }
   }
 
@@ -453,6 +488,31 @@ function refsMatchImages(refs: readonly string[], count: number): boolean {
     seen.add(photoId);
   }
   return true;
+}
+
+function visualCardFromQuote(
+  quote: ValidatedHumanQuote,
+  result: CalibrationRecordResult,
+  recordedAt: string,
+): VisualPresentationCard {
+  const status = result.photoArchiveStatus;
+  const photoCount = status === 'archived_private' ? result.photoRefs.length : 0;
+  const integrity = status === 'not_provided'
+    ? 'complete'
+    : status === 'archived_private' && photoCount > 0
+      ? 'complete'
+      : 'incomplete';
+  return {
+    make: quote.vehicle.make_evidence === 'unknown' ? null : quote.vehicle.make,
+    model: quote.vehicle.model_evidence === 'unknown' ? null : quote.vehicle.model,
+    year: quote.vehicle.year_evidence === 'unknown' ? null : quote.vehicle.year,
+    archiveStatus: status,
+    integrity,
+    quotedTotalMxn: quote.line_items.reduce((sum, line) => sum + line.price_mxn, 0),
+    photoCount,
+    lineCount: quote.line_items.length,
+    recordedAt,
+  };
 }
 
 function dedupeImages(images: readonly Buffer[]): Buffer[] {

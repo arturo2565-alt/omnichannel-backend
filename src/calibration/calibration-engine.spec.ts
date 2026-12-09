@@ -424,4 +424,46 @@ describe('CAL-006 calibration engine', () => {
     expect(pending.photoArchiveStatus).toBe('pending_private_archive');
     expect([...rejected.files.keys()].some((path) => path.includes('/photos/'))).toBe(false);
   });
+
+  it('adelanta la siguiente fotografía mientras escribe el manifiesto y no solapa dos PUT', async () => {
+    let activeStores = 0;
+    let overlapped = false;
+    const photos = {
+      async store({ bytes }: { caseId: string; bytes: Buffer }) {
+        activeStores += 1;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        activeStores -= 1;
+        const sha256 = validateCalibrationImage(bytes).sha256;
+        return { sha256, verified: true, assetPublicId: null, assetVersion: null };
+      },
+    };
+    const github = memoryGithub();
+    const writer = new CalibrationGithubWriter('test-token', github.transport);
+    let activeSaves = 0;
+    let maxSaves = 0;
+    const original = writer.saveVerifiedPhoto.bind(writer);
+    writer.saveVerifiedPhoto = async (document) => {
+      if (activeStores > 0) overlapped = true;
+      activeSaves += 1;
+      maxSaves = Math.max(maxSaves, activeSaves);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return await original(document);
+      } finally {
+        activeSaves -= 1;
+      }
+    };
+    const engine = new CalibrationEngine(writer, photos, () => '2026-11-06T18:00:00.000Z');
+    const images = [
+      minimalDecodablePng([10, 20, 30]),
+      minimalDecodablePng([40, 50, 60]),
+      minimalDecodablePng([70, 80, 90]),
+      minimalDecodablePng([12, 24, 36]),
+    ];
+    const saved = await engine.record(quote('case-test-parallel-photos'), images);
+    expect(saved.photoArchiveStatus).toBe('archived_private');
+    expect(saved.photoRefs).toEqual(['IMG-000001', 'IMG-000002', 'IMG-000003', 'IMG-000004']);
+    expect(overlapped).toBe(true);
+    expect(maxSaves).toBe(1);
+  });
 });
