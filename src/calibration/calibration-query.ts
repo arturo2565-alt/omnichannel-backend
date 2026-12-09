@@ -30,11 +30,11 @@ const PHONE = /\d{10,}/;
 const PLATE = /\b[A-Z]{3}-?\d{3,4}(?:-?[A-Z])?\b/;
 const SERVICES = new Set(['exterior_bath', 'bath_with_bodywork', 'color_change']);
 const WORK = new Set(['bodywork', 'disassembly', 'interior_frames']);
-const TREATMENTS = new Set(['repair_paint', 'paint', 'replace_paint', 'replace', 'mount_and_paint', 'other', 'uncertain']);
+const TREATMENTS = new Set(['repair_paint', 'paint', 'replace_paint', 'replace', 'mount_and_paint', 'mount', 'other', 'uncertain']);
 const EVIDENCE = new Set(['customer_provided', 'visual_inference', 'unknown']);
 const COMMERCIAL_EVIDENCE = new Set(['customer_provided', 'unknown']);
 const ARCHIVE = new Set(['not_provided', 'pending_private_archive', 'archived_private']);
-const REPAIR_LABOR = new Set(['mount_and_paint', 'paint', 'repair']);
+const REPAIR_LABOR = new Set(['mount_and_paint', 'paint', 'repair', 'mount']);
 
 export class CalibrationQueryError extends Error {
   constructor(readonly code: 'hidden' | 'forbidden' | 'invalid' | 'missing' | 'unavailable') {
@@ -345,7 +345,7 @@ export async function listCalibrationSeverity(
   const severity = query.severity ?? '';
   const validation = query.validation ?? '';
   const evidenceKind = query.evidence ?? '';
-  if (treatment && !new Set([...TREATMENTS, 'repair', 'mount_and_paint']).has(treatment)) throw new CalibrationQueryError('invalid');
+  if (treatment && !new Set([...TREATMENTS, 'repair', 'mount_and_paint', 'mount']).has(treatment)) throw new CalibrationQueryError('invalid');
   const operationalSeverity = new Set(['leve', 'medio', 'fuerte']);
   if (severity && severity !== 'unknown' && !operationalSeverity.has(severity)) {
     throw new CalibrationQueryError('invalid');

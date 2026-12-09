@@ -70,6 +70,7 @@ export type IntakePreview = {
   colors: IntakeDraft['colors'];
   lines: IntakeDraft['lines'];
   totalMxn: number | null;
+  totalSource: 'human_declaration' | 'calculated_from_lines' | null;
   conditions: string[];
   service: IntakeDraft['service'];
   paintScope: IntakeDraft['paintScope'];
@@ -504,7 +505,9 @@ function afInput(draft: IntakeDraft, images: Buffer[]): CalibrationImportInput {
       damage_severity: 'unknown',
       validation: 'human_confirmed',
     })),
-    visual_observations: [...workScopeNotes(draft), ...normalizationNotes(draft)],
+    visual_observations: [...(draft.totalSource === 'calculated_from_lines' && draft.lines.length > 1
+      ? ['Total calculado de las partidas. No es un total declarado por AutoFix.']
+      : []), ...workScopeNotes(draft), ...normalizationNotes(draft)],
     images,
     operator_statement: reviewedStatement(draft),
     severity: severityInput(draft),
@@ -533,7 +536,7 @@ function rqInput(draft: IntakeDraft): unknown {
       prices: money(line.priceMxn),
     })),
     quoted_total_mxn: draft.totalMxn,
-    conditions: [...normalizationNotes(draft), ...workScopeNotes(draft), ...colorConditions(draft)].slice(0, 8),
+    conditions: quoteConditions(draft),
     severity: severityInput(draft),
   };
 }
@@ -637,6 +640,13 @@ async function recordPaintScope(
   }
 }
 
+function quoteConditions(draft: IntakeDraft): string[] {
+  const calculated = draft.totalSource === 'calculated_from_lines' && draft.lines.length > 1
+    ? ['Total calculado de las partidas. No es un total declarado por AutoFix.']
+    : [];
+  return [...calculated, ...normalizationNotes(draft), ...workScopeNotes(draft), ...colorConditions(draft)].slice(0, 8);
+}
+
 function workScopeNotes(draft: IntakeDraft): string[] {
   return draft.lines.flatMap((line) => (
     line.scope
@@ -649,6 +659,7 @@ function treatmentWords(treatment: IntakeDraft['lines'][number]['treatment']): s
   if (treatment === 'replace_paint') return 'Reemplazo y pintura';
   if (treatment === 'repair_paint') return 'Reparación y pintura';
   if (treatment === 'mount_and_paint') return 'Montaje y pintura';
+  if (treatment === 'mount') return 'Montaje';
   if (treatment === 'replace') return 'Reemplazo';
   return 'Pintura';
 }
@@ -674,9 +685,10 @@ function money(amount: number) {
   };
 }
 
-function laborOf(treatment: IntakeDraft['lines'][number]['treatment']): 'repair' | 'paint' | 'mount_and_paint' {
+function laborOf(treatment: IntakeDraft['lines'][number]['treatment']): 'repair' | 'paint' | 'mount_and_paint' | 'mount' {
   if (treatment === 'paint') return 'paint';
   if (treatment === 'mount_and_paint') return 'mount_and_paint';
+  if (treatment === 'mount') return 'mount';
   return 'repair';
 }
 
@@ -809,6 +821,7 @@ function previewOf(
     colors: draft.colors,
     lines: draft.lines,
     totalMxn: draft.totalMxn,
+    totalSource: draft.totalSource,
     conditions: draft.conditions,
     service: draft.service,
     paintScope: draft.paintScope,

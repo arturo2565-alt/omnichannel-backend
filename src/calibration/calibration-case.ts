@@ -16,6 +16,8 @@ export const TREATMENTS = [
   'replace',
   // El montaje es mano de obra de la pieza nueva. No es una reparación de la original.
   'mount_and_paint',
+  // Montaje solo. No incluye pintura y no reescribe un montaje y pintura ya guardado.
+  'mount',
   'other',
   'uncertain',
 ] as const;

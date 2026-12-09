@@ -318,7 +318,7 @@ describe('CAL-017A repair quote contract', () => {
           ],
         }),
       ),
-    ).toThrow('not admitted');
+    ).not.toThrow();
     expect(() =>
       validateRepairQuote(
         fascia({

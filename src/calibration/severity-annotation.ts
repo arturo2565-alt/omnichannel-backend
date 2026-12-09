@@ -64,7 +64,7 @@ const GENERIC_ZONE = new Set([
   'pintura', 'mano de obra', 'hojalateria', 'reparacion', 'montaje', 'servicio',
   'general', 'varios', 'refaccion', 'labor', 'trabajo', 'global', 'piezas',
 ]);
-const AF_TREATMENTS = new Set(['repair_paint', 'paint', 'replace_paint', 'replace', 'mount_and_paint', 'other', 'uncertain']);
+const AF_TREATMENTS = new Set(['repair_paint', 'paint', 'replace_paint', 'replace', 'mount_and_paint', 'mount', 'other', 'uncertain']);
 
 export class SeverityError extends Error {
   constructor(readonly code: 'invalid' | 'missing' | 'conflict' | 'rejected' | 'limit' | 'forbidden' | 'unauthorized' | 'hidden') {
@@ -822,7 +822,7 @@ export function severityZoneForLine(line: {
   if (!line?.lineId || typeof line.part !== 'string' || !line.part.trim()) return null;
   if (line.role == null) return `af:${line.lineId}`;
   if (line.role !== 'part' && line.role !== 'labor') return null;
-  if (line.role === 'labor' && line.labor !== 'repair' && line.labor !== 'paint' && line.labor !== 'mount_and_paint') return null;
+  if (line.role === 'labor' && line.labor !== 'repair' && line.labor !== 'paint' && line.labor !== 'mount_and_paint' && line.labor !== 'mount') return null;
   if (!identifiesZone(line.part)) return null;
   return `rq:${normalizePart(line.part)}`;
 }
@@ -844,6 +844,8 @@ function repairZoneTreatment(lines: RepairObservation[]): string {
   if (labors.has('repair') && (labors.has('paint') || labors.has('mount_and_paint'))) return 'repair_paint';
   if (labors.has('repair')) return 'repair';
   if (labors.has('mount_and_paint')) return 'mount_and_paint';
+  if (labors.has('paint')) return 'paint';
+  if (labors.has('mount')) return 'mount';
   return 'paint';
 }
 
@@ -851,7 +853,7 @@ type RepairObservation = {
   line_id: string;
   part: string;
   role: 'part' | 'labor';
-  labor: 'repair' | 'paint' | 'mount_and_paint' | null;
+  labor: 'repair' | 'paint' | 'mount_and_paint' | 'mount' | null;
 };
 
 function parseRepairLines(value: unknown): RepairObservation[] | null {
@@ -862,7 +864,7 @@ function parseRepairLines(value: unknown): RepairObservation[] | null {
     const line = item as Record<string, unknown>;
     if (typeof line.line_id !== 'string' || typeof line.part !== 'string') return null;
     if (line.role !== 'part' && line.role !== 'labor') return null;
-    const labor = line.labor === 'repair' || line.labor === 'paint' || line.labor === 'mount_and_paint' ? line.labor : null;
+    const labor = line.labor === 'repair' || line.labor === 'paint' || line.labor === 'mount_and_paint' || line.labor === 'mount' ? line.labor : null;
     if (line.role === 'part' && line.labor != null) return null;
     if (line.role === 'labor' && !labor) return null;
     lines.push({

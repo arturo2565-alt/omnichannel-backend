@@ -127,7 +127,7 @@ function sparePartLine(lines: Array<Record<string, unknown>>, index: number): bo
     other !== line
     && typeof other.part === 'string'
     && fold(other.part) === part
-    && other.treatment === 'mount_and_paint'
+    && (other.treatment === 'mount_and_paint' || other.treatment === 'mount')
   ));
 }
 

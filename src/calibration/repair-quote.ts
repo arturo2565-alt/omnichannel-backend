@@ -11,7 +11,7 @@ import { CalibrationValidationError } from './calibration-case';
 export const REPAIR_SCHEMA_VERSION = '1.0.0';
 export const REPAIR_SOURCE_KEY = /^[a-zA-Z0-9_.:-]{4,150}$/;
 export const REPAIR_QUOTE_ID = /^RQ-\d{6}$/;
-export const REPAIR_LABOR = ['mount_and_paint', 'paint', 'repair'] as const;
+export const REPAIR_LABOR = ['mount_and_paint', 'paint', 'repair', 'mount'] as const;
 const LINE_ID = /^L(?:0[1-9]|[1-9]\d)$/;
 const DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const EMAIL = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i;
