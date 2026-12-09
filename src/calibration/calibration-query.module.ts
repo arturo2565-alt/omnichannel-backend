@@ -37,6 +37,7 @@ import {
 } from './calibration-query';
 import { liveCalibrationArchive } from './calibration-query-source';
 import { measureCalibrationRead, publicCalibrationSpan } from './calibration-read-meter';
+import { finishCalibrationRead, observeLiveCalibrationShadow } from './relational/calibration-shadow';
 
 export class CalibrationQueryService {
   constructor(private readonly archive?: CalibrationArchive) {}
@@ -162,13 +163,28 @@ export class CalibrationQueryController {
       if (access === 'hidden') throw new CalibrationQueryError('hidden');
       if (access === 'forbidden') throw new CalibrationQueryError('forbidden');
       const measured = await measureCalibrationRead(() => work(this.archive.open(process.env)));
+      const finished = await finishCalibrationRead(process.env, measured.result, () => (
+        observeLiveCalibrationShadow(process.env, this.archive.open(process.env))
+      ));
       this.logger.log(JSON.stringify({
         event: 'calibration_read',
         endpoint,
         totalMs: Date.now() - started,
         ...publicCalibrationSpan(measured.span),
       }));
-      return measured.result;
+      if (finished.shadow) {
+        this.logger.log(JSON.stringify({
+          event: 'calibration_shadow',
+          endpoint,
+          served: finished.shadow.served,
+          equivalent: finished.shadow.equivalent,
+          reason: finished.shadow.reason,
+          githubCases: finished.shadow.githubCases,
+          postgresCases: finished.shadow.postgresCases,
+          differences: finished.shadow.differences,
+        }));
+      }
+      return finished.body;
     } catch (err) {
       if (err instanceof CalibrationQueryError) {
         if (err.code === 'hidden' || err.code === 'missing') throw new NotFoundException();

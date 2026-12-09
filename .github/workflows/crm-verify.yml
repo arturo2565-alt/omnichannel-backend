@@ -35,6 +35,6 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: node --test scripts/explicit-staging-migration.test.mjs scripts/await-staging-deployment.test.mjs scripts/assert-staging-restore.test.mjs scripts/staging-backup-crypto.test.mjs scripts/staging-private-backup.test.mjs scripts/staging-tls-evidence.test.mjs
+      - run: node --test scripts/explicit-staging-migration.test.mjs scripts/await-staging-deployment.test.mjs scripts/assert-staging-restore.test.mjs scripts/staging-backup-crypto.test.mjs scripts/staging-private-backup.test.mjs scripts/staging-tls-evidence.test.mjs scripts/calibration-staging-prepare.test.mjs scripts/calibration-staging-backup-plan.test.mjs
       - run: npm test -- --runInBand --testPathIgnorePatterns='/node_modules/|/dist/|chat\.service\.spec|chat\.controller\.spec|resume-pending-quote-pricing|incoming-message\.debounce'
       - run: npm run build
