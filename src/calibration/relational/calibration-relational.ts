@@ -71,9 +71,9 @@ export type CalibrationStores = {
   write: 'github' | 'postgres';
 };
 
-const SCHEMA_SQL = readFileSync(join(__dirname, CALIBRATION_SCHEMA_FILE), 'utf8');
-const RECORD_CLASS_SQL = readFileSync(join(__dirname, CALIBRATION_RECORD_CLASS_FILE), 'utf8');
-const DOWN_SQL = readFileSync(join(__dirname, '001_calibration_schema_down.sql'), 'utf8');
+function readSchema(name: string): string {
+  return readFileSync(join(__dirname, name), 'utf8');
+}
 
 export function calibrationSchemaIsOutsideCrmMigrations(): boolean {
   return !STAGING_MIGRATION_FILES.some((file) => file.includes('calibration'));
@@ -113,8 +113,8 @@ export function resolveCalibrationStores(env: NodeJS.ProcessEnv): CalibrationSto
 export type CalibrationAudience = 'human' | 'synthetic';
 
 export async function applyCalibrationSchema(db: SqlRunner): Promise<void> {
-  await db.query(SCHEMA_SQL);
-  await db.query(RECORD_CLASS_SQL);
+  await db.query(readSchema(CALIBRATION_SCHEMA_FILE));
+  await db.query(readSchema(CALIBRATION_RECORD_CLASS_FILE));
 }
 
 export function operationalCalibrationRollback(): { read: 'github'; write: 'github'; dropSchema: false } {
@@ -182,8 +182,9 @@ export async function dropCalibrationSchema(db: SqlRunner, env: NodeJS.ProcessEn
   if (Number(rows[0]?.human ?? 0) > 0) {
     throw new Error('calibration relational: el esquema contiene documentos humanos.');
   }
+  const downSql = readSchema('001_calibration_schema_down.sql');
   await db.query(
-    `SELECT set_config('calibration.allow_schema_drop', 'yes', false);\n${DOWN_SQL}\nSELECT set_config('calibration.allow_schema_drop', '', false);`,
+    `SELECT set_config('calibration.allow_schema_drop', 'yes', false);\n${downSql}\nSELECT set_config('calibration.allow_schema_drop', '', false);`,
   );
 }
 
