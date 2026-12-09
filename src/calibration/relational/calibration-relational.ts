@@ -161,8 +161,105 @@ export function planHumanCopy(): {
   };
 }
 
-export function executeHumanCopy(): never {
+export function calibrationChangeAuthorizations(): {
+  copy: { flag: 'CALIBRATION_PG_HUMAN_COPY'; granted: false; changesReader: false; changesWriter: false };
+  reader: { flag: 'CALIBRATION_READ_STORE'; granted: false; requires: 'shadow_match_after_authorized_human_copy' };
+  writer: { flag: 'CALIBRATION_PG_WRITE'; granted: false; requires: 'separate_authorization' };
+} {
+  return {
+    copy: { flag: 'CALIBRATION_PG_HUMAN_COPY', granted: false, changesReader: false, changesWriter: false },
+    reader: { flag: 'CALIBRATION_READ_STORE', granted: false, requires: 'shadow_match_after_authorized_human_copy' },
+    writer: { flag: 'CALIBRATION_PG_WRITE', granted: false, requires: 'separate_authorization' },
+  };
+}
+
+export function executeHumanCopy(_env?: NodeJS.ProcessEnv): never {
   throw new Error('calibration relational: la copia humana no está autorizada.');
+}
+
+export async function rehearseCalibrationCopy(
+  archive: { read(path: string): Promise<string | null> },
+  db: SqlRunner,
+): Promise<{ imported: string[]; githubWrites: 0 }> {
+  const guarded = {
+    async read(path: string) {
+      return archive.read(path);
+    },
+  };
+  const indexText = await guarded.read('data/index.json');
+  const cases = indexText ? (JSON.parse(indexText) as { cases?: Record<string, string> }).cases : null;
+  const ids = Object.keys(cases ?? {});
+  if (ids.length === 0 || ids.some((id) => !syntheticSubjectId(id))) {
+    throw new Error('calibration relational: la copia humana no está autorizada.');
+  }
+  for (const subjectId of ids) {
+    const casePath = cases?.[subjectId];
+    const caseText = casePath ? await guarded.read(casePath) : null;
+    const manifestText = await guarded.read(`data/photos/${subjectId}/IMG-000001.json`);
+    const noteText = await guarded.read(`data/annotations/severity/visual/${subjectId}/index.json`);
+    const approvalText = await guarded.read(`data/approvals/${subjectId}.json`);
+    if (!caseText || !manifestText || !noteText || !approvalText) {
+      throw new Error('calibration relational: el ensayo no tiene el expediente completo.');
+    }
+    const record = JSON.parse(caseText) as {
+      source?: { source_case_key?: string };
+      vehicle?: { make?: string; model?: string; year?: number };
+      line_items?: Array<{ line_id: string; part: string; treatment: string | null; price_mxn: number; validation?: string }>;
+      photo_archive_status?: CalibrationSnapshot['archiveStatus'];
+      updated_at?: string;
+    };
+    const manifest = JSON.parse(manifestText) as { sha256?: string; asset_public_id?: string };
+    const note = JSON.parse(noteText) as { level?: string };
+    const approval = JSON.parse(approvalText) as { decision?: 'validated' | 'retained' | 'conflict'; actor_key?: string; recorded_at?: string };
+    const lines = record.line_items ?? [];
+    const recordedAt = record.updated_at ?? new Date(0).toISOString();
+    const sourceCaseKey = String(record.source?.source_case_key ?? '');
+    if (!sourceCaseKey.startsWith('synthetic:')) {
+      throw new Error('calibration relational: la copia humana no está autorizada.');
+    }
+    const original = JSON.parse(caseText) as Record<string, unknown>;
+    await importCalibrationSnapshot(db, {
+      subjectId,
+      channel: 'af',
+      corpus: 'synthetic',
+      sourceCaseKey,
+      original,
+      make: record.vehicle?.make ?? null,
+      model: record.vehicle?.model ?? null,
+      year: record.vehicle?.year ?? null,
+      archiveStatus: record.photo_archive_status ?? 'not_provided',
+      integrity: 'complete',
+      quotedTotalMxn: lines.reduce((sum, line) => sum + line.price_mxn, 0),
+      recordedAt,
+      lines: lines.map((line) => ({
+        lineId: line.line_id,
+        part: line.part,
+        treatment: line.treatment,
+        priceMxn: line.price_mxn,
+        provenance: line.validation === 'human_confirmed' ? 'human_quote' : 'catalog_inference',
+      })),
+      photos: [{
+        photoId: 'IMG-000001',
+        sha256: String(manifest.sha256 ?? ''),
+        storageStatus: 'verified',
+        assetPublicId: manifest.asset_public_id ?? null,
+      }],
+      annotations: [{
+        kind: 'severity',
+        key: 'zona-1',
+        body: { level: note.level ?? 'unknown' },
+        state: 'recorded',
+        recordedAt,
+      }],
+      approvals: [{
+        kind: 'severity',
+        decision: approval.decision ?? 'retained',
+        actorKey: approval.actor_key ?? null,
+        recordedAt: approval.recorded_at ?? recordedAt,
+      }],
+    });
+  }
+  return { imported: ids, githubWrites: 0 };
 }
 
 /**
@@ -527,14 +624,18 @@ export async function findComparableLines(
   }));
 }
 
+function syntheticSubjectId(subjectId: string): boolean {
+  const match = /^(AF|RQ|CQ)-(\d{6})$/.exec(subjectId);
+  const number = Number(match?.[2] ?? 0);
+  return Boolean(match) && number >= SYNTHETIC_SUBJECT_MIN && number <= SYNTHETIC_SUBJECT_MAX;
+}
+
 function assertSyntheticSnapshot(snapshot: CalibrationSnapshot): void {
   if (snapshot.corpus !== 'synthetic') {
     throw new Error('calibration relational: los expedientes humanos no se importan.');
   }
-  const match = /^(AF|RQ|CQ)-(\d{6})$/.exec(snapshot.subjectId);
-  const number = Number(match?.[2] ?? 0);
   const channel = snapshot.subjectId.slice(0, 2).toLowerCase();
-  if (!match || channel !== snapshot.channel || number < SYNTHETIC_SUBJECT_MIN || number > SYNTHETIC_SUBJECT_MAX) {
+  if (!syntheticSubjectId(snapshot.subjectId) || channel !== snapshot.channel) {
     throw new Error('calibration relational: el sintético tiene que usar la banda 800000.');
   }
   if (!snapshot.sourceCaseKey.startsWith('synthetic:')) {

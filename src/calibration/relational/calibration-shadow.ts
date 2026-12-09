@@ -9,6 +9,8 @@ import {
 /**
  * La sombra compara colecciones y deja la respuesta en GitHub.
  * Una colección incompleta no se trata como equivalente.
+ * La equivalencia shadow solo se puede comprobar después de una copia humana autorizada.
+ * Autorizar la copia no cambia el lector ni el escritor.
  */
 
 export type CorpusProjection = {
@@ -28,7 +30,7 @@ export type CorpusProjection = {
 export type ShadowReport = {
   served: 'github';
   equivalent: boolean;
-  reason: 'match' | 'drift' | 'coverage' | 'synthetic_only' | 'unavailable';
+  reason: 'match' | 'drift' | 'coverage' | 'synthetic_only' | 'human_copy_required' | 'unavailable';
   githubCases: number;
   postgresCases: number;
   differences: null | {
@@ -55,6 +57,19 @@ const EMPTY_LISTS = {
   approvals: {},
 };
 
+/** La equivalencia se comprueba solo después de una copia humana autorizada. */
+export function shadowCertificationOrder(): {
+  equivalentNow: false;
+  reason: 'human_copy_required';
+  steps: ['authorized_human_copy', 'shadow_compare', 'reader_authorization', 'writer_authorization'];
+} {
+  return {
+    equivalentNow: false,
+    reason: 'human_copy_required',
+    steps: ['authorized_human_copy', 'shadow_compare', 'reader_authorization', 'writer_authorization'],
+  };
+}
+
 export function compareCalibrationMembership(
   github: CorpusProjection,
   postgres: CorpusProjection,
@@ -62,7 +77,7 @@ export function compareCalibrationMembership(
   const githubCases = github.ids.length;
   const postgresCases = postgres.ids.length;
   if (postgres.corpus !== 'human') {
-    return { served: 'github', equivalent: false, reason: 'synthetic_only', githubCases, postgresCases, differences: null };
+    return { served: 'github', equivalent: false, reason: 'human_copy_required', githubCases, postgresCases, differences: null };
   }
   const sameIds = sameMembership(github.ids, postgres.ids);
   if (!github.complete || !sameIds) {

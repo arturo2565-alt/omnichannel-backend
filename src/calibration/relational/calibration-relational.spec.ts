@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DataSource, type DataSourceOptions, type QueryRunner } from 'typeorm';
@@ -16,6 +16,7 @@ import { VISUAL_PRESENTATION_PATH } from '../presentation-index';
 import {
   compareCalibrationCollections,
   compareCalibrationMembership,
+  shadowCertificationOrder,
   finishCalibrationRead,
   projectGithubMembership,
   projectRelationalCorpus,
@@ -32,8 +33,10 @@ import {
   findComparableLines,
   importCalibrationSnapshot,
   operationalCalibrationRollback,
+  calibrationChangeAuthorizations,
   executeHumanCopy,
   planCalibrationSync,
+  rehearseCalibrationCopy,
   planHumanCopy,
   readRelationalDetail,
   readRelationalPage,
@@ -119,6 +122,32 @@ function snapshot(number: number, price = 4500): CalibrationSnapshot {
   };
 }
 
+describe('arranque sin SQL de migración', () => {
+  it('carga Nest sin los archivos SQL del build', () => {
+    const names = [
+      '001_calibration_schema.sql',
+      '002_calibration_record_class.sql',
+      '001_calibration_schema_down.sql',
+    ];
+    for (const name of names) renameSync(join(__dirname, name), join(__dirname, `${name}.aside`));
+    try {
+      jest.isolateModules(() => {
+        require('./calibration-relational');
+        require('../calibration-query.module');
+      });
+    } finally {
+      for (const name of names) {
+        const aside = join(__dirname, `${name}.aside`);
+        try {
+          renameSync(aside, join(__dirname, name));
+        } catch {
+          // El archivo ya volvió a su sitio.
+        }
+      }
+    }
+  });
+});
+
 describe('banderas de la migración relacional', () => {
   it('permanece en GitHub y rechaza la escritura dual', async () => {
     expect(calibrationSchemaIsOutsideCrmMigrations()).toBe(true);
@@ -144,7 +173,16 @@ describe('banderas de la migración relacional', () => {
     expect(() => assertDisposableCalibrationDatabase('postgres://db.railway.internal:5432/railway')).toThrow(/local/);
     expect(operationalCalibrationRollback()).toEqual({ read: 'github', write: 'github', dropSchema: false });
     expect(planHumanCopy()).toMatchObject({ execute: false, source: 'github-readonly', recordClass: 'human_verified' });
-    expect(() => executeHumanCopy()).toThrow(/no está autorizada/);
+    expect(shadowCertificationOrder().steps).toEqual([
+      'authorized_human_copy',
+      'shadow_compare',
+      'reader_authorization',
+      'writer_authorization',
+    ]);
+    expect(calibrationChangeAuthorizations().copy).toMatchObject({ granted: false, changesReader: false, changesWriter: false });
+    expect(calibrationChangeAuthorizations().reader.granted).toBe(false);
+    expect(calibrationChangeAuthorizations().writer.granted).toBe(false);
+    expect(() => executeHumanCopy({ CALIBRATION_PG_HUMAN_COPY: 'yes' })).toThrow(/no está autorizada/);
     expect(planCalibrationSync()).toMatchObject({
       authority: 'github',
       direction: 'github_to_postgres',
@@ -426,7 +464,57 @@ describe('prototipo PostgreSQL con expedientes sintéticos', () => {
     }).catch((err: Error) => {
       if (!/rollback-human-probe/.test(err.message)) throw err;
     });
+    await transaction(async (sql) => {
+      const rehearsalId = 'AF-890001';
+      const rehearsed = await rehearseCalibrationCopy({
+        write() {
+          throw new Error('github-write');
+        },
+        async read(path: string) {
+          if (path === 'data/index.json') {
+            return JSON.stringify({ cases: { [rehearsalId]: `data/cases/${rehearsalId}.json` } });
+          }
+          if (path === `data/cases/${rehearsalId}.json`) {
+            return JSON.stringify({
+              case_id: rehearsalId,
+              source: { kind: 'autofix_human_quote', source_case_key: `synthetic:${rehearsalId}` },
+              vehicle: { make: 'Volkswagen', model: 'Jetta', year: 2013 },
+              line_items: [{ line_id: 'L1', part: 'Puerta', treatment: 'repair_paint', price_mxn: 4500, validation: 'human_confirmed' }],
+              photo_archive_status: 'archived_private',
+              updated_at: '2026-02-01T00:00:00.000Z',
+            });
+          }
+          if (path === `data/photos/${rehearsalId}/IMG-000001.json`) {
+            return JSON.stringify({ sha256: 'd'.repeat(64), asset_public_id: `pegazuz_calibration/${rehearsalId}/${'d'.repeat(32)}` });
+          }
+          if (path === `data/annotations/severity/visual/${rehearsalId}/index.json`) {
+            return JSON.stringify({ level: 'fuerte' });
+          }
+          if (path === `data/approvals/${rehearsalId}.json`) {
+            return JSON.stringify({ decision: 'validated', actor_key: 'owner-key', recorded_at: '2026-02-01T00:00:00.000Z' });
+          }
+          return null;
+        },
+      }, sql);
+      expect(rehearsed).toEqual({ imported: [rehearsalId], githubWrites: 0 });
+      const detail = await readRelationalDetail(sql, rehearsalId, 'synthetic');
+      expect(detail?.sourceCaseKey).toBe(`synthetic:${rehearsalId}`);
+      expect(detail?.sha256).toHaveLength(64);
+      expect(detail?.lines).toBe(1);
+      expect(detail?.photos).toBe(1);
+      expect(detail?.annotations).toBe(1);
+      expect(await findComparableLines(sql, { model: 'Jetta', part: 'Puerta', treatment: 'repair_paint' })).toEqual([]);
+      throw new Error('rollback-rehearsal');
+    }).catch((err: Error) => {
+      if (!/rollback-rehearsal/.test(err.message)) throw err;
+    });
     expect((await readRelationalSummary(db)).caseCount).toBe(0);
+    await expect(rehearseCalibrationCopy({
+      async read(path: string) {
+        if (path === 'data/index.json') return JSON.stringify({ cases: { 'AF-000010': 'data/cases/AF-000010.json' } });
+        return null;
+      },
+    }, db)).rejects.toThrow(/no está autorizada/);
     const projected = await projectRelationalCorpus(db);
     expect(projected.corpus).toBe('synthetic');
     expect(projected.severities[subjectId]).toEqual(['leve']);
@@ -441,7 +529,7 @@ describe('prototipo PostgreSQL con expedientes sintéticos', () => {
     postgres.totals[subjectId] = 1;
     expect(compareCalibrationCollections(github, postgres).differences?.totals).toBe(1);
     expect(compareCalibrationCollections(github, { ...postgres, ids: [] }).differences).toBeNull();
-    expect(compareCalibrationMembership(github, projected).reason).toBe('synthetic_only');
+    expect(compareCalibrationMembership(github, projected).reason).toBe('human_copy_required');
     await transaction((sql) => importCalibrationSnapshot(sql, snapshot(99999)));
     await transaction((sql) => removeSyntheticSubject(sql, syntheticSubject(99999)));
     await expect(dropCalibrationSchema(db, {})).rejects.toThrow(/ordinario/);
