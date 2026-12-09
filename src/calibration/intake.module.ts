@@ -14,6 +14,7 @@ import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
 import { IntakeAccessError, prepareHumanIntake, registerHumanIntake, type IntakeBody } from './intake-session';
+import { intakeSemanticCaller } from './intake-semantic-client';
 import { isAgentIntake } from './intake-origin';
 
 /**
@@ -28,12 +29,12 @@ const ROOT_KEYS = new Set(['text', 'photos', 'corrections', 'reviewToken', 'inta
 export class IntakeController {
   @Post('prepare')
   prepare(@CurrentUser() user: AuthenticatedUser, @Body() body: unknown) {
-    return this.run(() => prepareHumanIntake(process.env, user, parseBody(body)));
+    return this.run(() => prepareHumanIntake(process.env, user, parseBody(body), { model: intakeSemanticCaller(process.env) }));
   }
 
   @Post('register')
   register(@CurrentUser() user: AuthenticatedUser, @Body() body: unknown) {
-    return this.run(() => registerHumanIntake(process.env, user, parseBody(body)));
+    return this.run(() => registerHumanIntake(process.env, user, parseBody(body), { model: intakeSemanticCaller(process.env) }));
   }
 
   private async run<T>(work: () => Promise<T>): Promise<T> {

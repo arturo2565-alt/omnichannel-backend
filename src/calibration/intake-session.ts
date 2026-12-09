@@ -36,6 +36,14 @@ import {
 import { openInternalDamageFiles } from './internal-damage-review.module';
 import { openColorFiles } from './color-review.module';
 import { classifyPaintColor, type BaseColor, type PaintSystem } from './paint-class';
+import {
+  applySemanticReading,
+  compareIntakeReadings,
+  interpretSemanticProposal,
+  semanticModeOf,
+  semanticUsage,
+  type SemanticView,
+} from './intake-semantic';
 
 /**
  * Prepara y registra un expediente humano por vez.
@@ -82,6 +90,7 @@ export type IntakePreview = {
   photoCount: number;
   privacyWithheld: number;
   suggestion: ModelSuggestion | null;
+  semantic: SemanticView | null;
   disposition: IntakeDisposition;
   recordId?: string;
   photoArchive: 'sin_fotografias' | 'pendiente' | 'archivado';
@@ -111,6 +120,7 @@ export type PreparedIntake = {
   photoShas: string[];
   privacyWithheld: number;
   suggestion: ModelSuggestion | null;
+  semantic: SemanticView | null;
   calls: IntakeCalls;
   timings: Pick<IntakeTimings, 'extractMs' | 'validateMs' | 'privacyMs'>;
 };
@@ -272,8 +282,41 @@ export async function composeIntake(
   let draft = applyIntakeCorrections(extracted, readIntakeCorrections(body.corrections));
   const extractMs = Date.now() - extractStarted;
   let suggestion: ModelSuggestion | null = null;
+  let semantic: SemanticView | null = null;
   let model = 0;
-  const unresolved = draft.lines.length === 0
+  const semanticMode = semanticModeOf(env);
+  const baseline = draft;
+  if (semanticMode && deps.model && !draft.gaps.includes('dato_personal')) {
+    model = 1;
+    const startedModel = Date.now();
+    try {
+      const proposed = await deps.model(text);
+      const usage = semanticUsage(proposed);
+      const reading = interpretSemanticProposal(proposed, text);
+      const latencyMs = usage.latencyMs ?? (Date.now() - startedModel);
+      if (!reading.accepted) {
+        semantic = semanticView('recovered', false, latencyMs, usage, reading, null);
+      } else if (semanticMode === 'primary') {
+        draft = applySemanticReading(draft, reading, images.length);
+        semantic = semanticView('primary', true, latencyMs, usage, reading, compareIntakeReadings(baseline, reading));
+      } else {
+        semantic = semanticView('evaluate', false, latencyMs, usage, reading, compareIntakeReadings(baseline, reading));
+      }
+    } catch {
+      semantic = {
+        mode: 'recovered',
+        applied: false,
+        latencyMs: Date.now() - startedModel,
+        inputTokens: null,
+        outputTokens: null,
+        inferences: [],
+        ambiguities: [],
+        notes: ['El intérprete no respondió. Se conservó la lectura determinista.'],
+        comparison: null,
+      };
+    }
+  }
+  const unresolved = !semanticMode && draft.lines.length === 0
     && draft.gaps.includes('extraccion_insuficiente')
     && !draft.gaps.some((gap) => gap === 'pieza_ambigua' || gap === 'tratamiento_incompatible' || gap === 'precio_no_entero' || gap === 'dato_personal');
   if (unresolved && String(env.CALIBRATION_INTAKE_MODEL ?? '') === 'on' && deps.model) {
@@ -288,6 +331,7 @@ export async function composeIntake(
     photoShas: shas,
     privacyWithheld: withheld,
     suggestion,
+    semantic,
     calls: { github: 0, cloudinary: 0, model },
     timings: { extractMs, validateMs, privacyMs },
   };
@@ -640,6 +684,29 @@ async function recordPaintScope(
   }
 }
 
+function semanticView(
+  mode: SemanticView['mode'],
+  applied: boolean,
+  latencyMs: number | null,
+  usage: { inputTokens: number | null; outputTokens: number | null },
+  reading: { inferences: SemanticView['inferences']; ambiguities: string[]; notes: string[] },
+  comparison: SemanticView['comparison'],
+): SemanticView {
+  return {
+    mode,
+    applied,
+    latencyMs,
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    inferences: reading.inferences,
+    ambiguities: reading.ambiguities,
+    notes: mode === 'recovered'
+      ? ['La respuesta del intérprete no cumple el contrato. Se conservó la lectura determinista.']
+      : reading.notes,
+    comparison,
+  };
+}
+
 function quoteConditions(draft: IntakeDraft): string[] {
   const calculated = draft.totalSource === 'calculated_from_lines' && draft.lines.length > 1
     ? ['Total calculado de las partidas. No es un total declarado por AutoFix.']
@@ -833,6 +900,7 @@ function previewOf(
     photoCount: prepared.images.length,
     privacyWithheld: prepared.privacyWithheld,
     suggestion: prepared.suggestion,
+    semantic: prepared.semantic,
     disposition: extra.disposition,
     recordId: extra.recordId,
     photoArchive: extra.photoArchive,
