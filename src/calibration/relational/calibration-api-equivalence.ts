@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   CalibrationQueryError,
   listCalibrationCases,
@@ -21,7 +23,7 @@ import {
   interventionSubjectPath,
 } from '../part-intervention';
 import { severitySubjectPath } from '../severity-annotation';
-import type { SqlRunner } from './calibration-relational';
+import { resolveCalibrationStores, type SqlRunner } from './calibration-relational';
 
 /**
  * El lector oficial sigue en GitHub.
@@ -109,7 +111,46 @@ export type HumanReadSnapshot = {
   annotations: HumanAnnotation[];
   photographs: HumanPhotograph[];
   evidence: { commercial: EvidenceTally; repairs: EvidenceTally } | null;
+  sources?: Record<string, string> | null;
 };
+
+export type ReadOnlyArchive = {
+  read(path: string): Promise<string | null>;
+};
+
+export type PhotographLocator = {
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  assetVersion: number;
+  sizeBytes: number;
+  deliveryType: 'authenticated';
+  storageProvider: 'cloudinary';
+  assetPublicId: string;
+};
+
+const READ_SOURCE_PATHS = [
+  'data/evidence/index.json',
+  'data/commercial/index.json',
+  'data/repairs/index.json',
+] as const;
+
+export function readProjectionIsOpen(env: NodeJS.ProcessEnv): boolean {
+  const value = (name: string) => String(env[name] ?? '').trim().toLowerCase();
+  const read = value('CALIBRATION_READ_STORE');
+  const write = value('CALIBRATION_WRITE_STORE');
+  return value('PEGAZUZ_ENV') === 'staging'
+    && value('CALIBRATION_READ_PROJECTION') === 'yes'
+    && value('CALIBRATION_READ_PROJECTION_CONFIRMED') === 'github-readonly'
+    && value('DB_SYNCHRONIZE') === 'false'
+    && value('CALIBRATION_PG_HUMAN_COPY') !== 'yes'
+    && value('CALIBRATION_HUMAN_COPY_CONFIRMED') !== 'github-readonly'
+    && (read === '' || read === 'github')
+    && (write === '' || write === 'github')
+    && value('CALIBRATION_DUAL_WRITE') !== 'yes'
+    && value('CALIBRATION_PG_WRITE') !== 'yes'
+    && value('RAILWAY_ENVIRONMENT_NAME') !== 'production'
+    && value('RAILWAY_SERVICE_NAME') !== 'omnichannel-backend'
+    && value('CRM_PRODUCTION_MIGRATE') === '';
+}
 
 export type HumanInventory = {
   af: number;
@@ -352,28 +393,42 @@ export async function loadHumanInventory(db: SqlRunner): Promise<HumanInventory>
 }
 
 export async function loadHumanReadSnapshot(db: SqlRunner): Promise<HumanReadSnapshot> {
-  const [documents, annotations, photographs] = await Promise.all([
-    db.query<Array<DocumentRow & { original_json: unknown }>>(
-      `SELECT subject_id, channel, corpus, document_sha256, original_json
-         FROM calibration.source_document
-        WHERE record_class = 'human_verified'
-        ORDER BY subject_id`,
-    ),
-    db.query<Array<{ subject_id: string; kind: HumanAnnotation['kind']; annotation_key: string; state: HumanAnnotation['state']; body: unknown }>>(
-      `SELECT a.subject_id, a.kind, a.annotation_key, a.state, a.body
-         FROM calibration.annotation a
-         JOIN calibration.source_document d ON d.subject_id = a.subject_id
-        WHERE d.record_class = 'human_verified'
-        ORDER BY a.subject_id, a.kind, a.annotation_key`,
-    ),
-    db.query<Array<{ subject_id: string; photo_id: string; content_sha256: string; storage_status: string; asset_public_id: string | null; asset_version: number | null }>>(
-      `SELECT p.subject_id, p.photo_id, p.content_sha256, p.storage_status, p.asset_public_id, p.asset_version
-         FROM calibration.photograph p
-         JOIN calibration.source_document d ON d.subject_id = p.subject_id
-        WHERE d.record_class = 'human_verified'
-        ORDER BY p.subject_id, p.photo_id`,
-    ),
-  ]);
+  const documents = await db.query<Array<DocumentRow & { original_json: unknown }>>(
+    `SELECT subject_id, channel, corpus, document_sha256, original_json
+       FROM calibration.source_document
+      WHERE record_class = 'human_verified'
+      ORDER BY subject_id`,
+  );
+  const annotations = await db.query<Array<{ subject_id: string; kind: HumanAnnotation['kind']; annotation_key: string; state: HumanAnnotation['state']; body: unknown }>>(
+    `SELECT a.subject_id, a.kind, a.annotation_key, a.state, a.body
+       FROM calibration.annotation a
+       JOIN calibration.source_document d ON d.subject_id = a.subject_id
+      WHERE d.record_class = 'human_verified'
+      ORDER BY a.subject_id, a.kind, a.annotation_key`,
+  );
+  const photographs = await db.query<Array<{
+    subject_id: string;
+    photo_id: string;
+    content_sha256: string;
+    storage_status: string;
+    asset_public_id: string | null;
+    asset_version: number | null;
+    mime_type: HumanPhotograph['mimeType'];
+    size_bytes: number | null;
+    delivery_type: string | null;
+    storage_provider: string | null;
+  }>>(
+    `SELECT p.subject_id, p.photo_id, p.content_sha256, p.storage_status, p.asset_public_id, p.asset_version,
+            p.mime_type, p.size_bytes, p.delivery_type, p.storage_provider
+       FROM calibration.photograph p
+       JOIN calibration.source_document d ON d.subject_id = p.subject_id
+      WHERE d.record_class = 'human_verified'
+      ORDER BY p.subject_id, p.photo_id`,
+  );
+  const sources = await db.query<Array<{ path: string; body: string }>>(
+    `SELECT path, body FROM calibration.read_source ORDER BY path`,
+  );
+  const sourceMap = Object.fromEntries(sources.map((row) => [row.path, row.body]));
   return {
     documents: documents.filter((row) => row.corpus === 'human').map((row) => ({
       subjectId: row.subject_id,
@@ -395,12 +450,13 @@ export async function loadHumanReadSnapshot(db: SqlRunner): Promise<HumanReadSna
       storageStatus: row.storage_status,
       assetPublicId: row.asset_public_id,
       assetVersion: row.asset_version == null ? null : Number(row.asset_version),
-      mimeType: null,
-      sizeBytes: null,
-      deliveryType: null,
-      storageProvider: null,
+      mimeType: row.mime_type,
+      sizeBytes: row.size_bytes == null ? null : Number(row.size_bytes),
+      deliveryType: row.delivery_type,
+      storageProvider: row.storage_provider,
     })),
     evidence: null,
+    sources: Object.keys(sourceMap).length > 0 ? sourceMap : null,
   };
 }
 
@@ -413,9 +469,13 @@ export function filesOfHumanSnapshot(snapshot: HumanReadSnapshot): Record<string
     if (document.channel === 'af') cases[document.subjectId] = path;
   }
   files['data/index.json'] = JSON.stringify({ cases });
-  files['data/repairs/index.json'] = JSON.stringify(opportunityIndex(snapshot.documents, 'rq'));
-  files['data/commercial/index.json'] = JSON.stringify(opportunityIndex(snapshot.documents, 'cq'));
-  if (snapshot.evidence) {
+  files['data/repairs/index.json'] = snapshot.sources?.['data/repairs/index.json']
+    ?? JSON.stringify(opportunityIndex(snapshot.documents, 'rq'));
+  files['data/commercial/index.json'] = snapshot.sources?.['data/commercial/index.json']
+    ?? JSON.stringify(opportunityIndex(snapshot.documents, 'cq'));
+  if (snapshot.sources?.['data/evidence/index.json']) {
+    files['data/evidence/index.json'] = snapshot.sources['data/evidence/index.json'];
+  } else if (snapshot.evidence) {
     files['data/evidence/index.json'] = JSON.stringify({
       commercial: snapshot.evidence.commercial,
       repairs: snapshot.evidence.repairs,
@@ -649,4 +709,280 @@ function objectOf(value: unknown): Record<string, unknown> | null {
   }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   return value as Record<string, unknown>;
+}
+
+export function photographLocator(
+  manifest: Record<string, unknown>,
+  subjectId: string,
+  photoId: string,
+  storedSha: string,
+  storedPublicId: string | null,
+): PhotographLocator | null {
+  if (manifest.photo_id !== photoId || manifest.case_id !== subjectId) return null;
+  if (manifest.content_sha256 !== storedSha || !/^[a-f0-9]{64}$/.test(storedSha)) return null;
+  const mime = manifest.mime_type;
+  if (mime !== 'image/jpeg' && mime !== 'image/png' && mime !== 'image/webp') return null;
+  const version = Number(manifest.asset_version);
+  const size = Number(manifest.size_bytes);
+  const publicId = typeof manifest.asset_public_id === 'string' ? manifest.asset_public_id : '';
+  const canonical = `pegazuz_calibration/${subjectId}/${storedSha.slice(0, 32)}`;
+  const owned = manifest.storage_provider === 'cloudinary'
+    && manifest.storage_status === 'verified'
+    && manifest.delivery_type === 'authenticated'
+    && Number.isInteger(version) && version > 0
+    && Number.isInteger(size) && size > 0 && size <= 5_242_880
+    && publicId === canonical
+    && publicId === storedPublicId
+    && !publicId.includes('probe')
+    && !publicId.includes('AF-900');
+  if (!owned) return null;
+  return {
+    mimeType: mime,
+    assetVersion: version,
+    sizeBytes: size,
+    deliveryType: 'authenticated',
+    storageProvider: 'cloudinary',
+    assetPublicId: publicId,
+  };
+}
+
+export async function prepareHumanReadProjection(
+  source: ReadOnlyArchive,
+  photographs: HumanPhotograph[],
+): Promise<{
+  sources: Record<string, string>;
+  photographs: Array<{ photo: HumanPhotograph; locator: PhotographLocator | null }>;
+}> {
+  const sources: Record<string, string> = {};
+  for (const path of READ_SOURCE_PATHS) {
+    const text = await source.read(path);
+    if (text == null || text.length < 2 || text.length > 262_144) {
+      throw new Error('calibration relational: falta un índice de lectura.');
+    }
+    const parsed = objectOf(JSON.parse(text) as unknown);
+    if (!parsed) throw new Error('calibration relational: el índice de lectura no es un objeto.');
+    sources[path] = text;
+  }
+  const prepared: Array<{ photo: HumanPhotograph; locator: PhotographLocator | null }> = [];
+  for (const photo of photographs) {
+    if (!photo.subjectId.startsWith('AF-') || Number(photo.subjectId.slice(3)) >= SYNTHETIC_SUBJECT_BAND) continue;
+    const text = await source.read(`data/photos/${photo.subjectId}/${photo.photoId}.json`);
+    const manifest = text ? objectOf(JSON.parse(text) as unknown) : null;
+    const locator = manifest
+      ? photographLocator(manifest, photo.subjectId, photo.photoId, photo.contentSha256, photo.assetPublicId)
+      : null;
+    prepared.push({ photo, locator });
+  }
+  return { sources, photographs: prepared };
+}
+
+export async function writeHumanReadProjection(
+  db: SqlRunner,
+  plan: Awaited<ReturnType<typeof prepareHumanReadProjection>>,
+): Promise<{ sourcesStored: number; sourcesReused: number; photosUpdated: number; photosReused: number; photosSkipped: number; photosConflict: number }> {
+  await applyReadProjectionSchema(db);
+  let sourcesStored = 0;
+  let sourcesReused = 0;
+  for (const [path, body] of Object.entries(plan.sources)) {
+    const existing = await db.query<Array<{ body: string }>>(
+      `SELECT body FROM calibration.read_source WHERE path = $1`,
+      [path],
+    );
+    if (existing.length === 0) {
+      await db.query(
+        `INSERT INTO calibration.read_source (path, body) VALUES ($1, $2)`,
+        [path, body],
+      );
+      sourcesStored += 1;
+      continue;
+    }
+    if (existing[0].body === body) {
+      sourcesReused += 1;
+      continue;
+    }
+    throw new Error('calibration relational: el índice de lectura ya guardado difiere del origen.');
+  }
+  let photosUpdated = 0;
+  let photosReused = 0;
+  let photosSkipped = 0;
+  let photosConflict = 0;
+  for (const item of plan.photographs) {
+    if (!item.locator) {
+      photosSkipped += 1;
+      continue;
+    }
+    if (item.photo.storageStatus !== 'verified') {
+      photosSkipped += 1;
+      continue;
+    }
+    const locator = item.locator;
+    const filled = item.photo.mimeType != null
+      || item.photo.assetVersion != null
+      || item.photo.sizeBytes != null
+      || item.photo.deliveryType != null
+      || item.photo.storageProvider != null;
+    const same = item.photo.mimeType === locator.mimeType
+      && item.photo.assetVersion === locator.assetVersion
+      && item.photo.sizeBytes === locator.sizeBytes
+      && item.photo.deliveryType === locator.deliveryType
+      && item.photo.storageProvider === locator.storageProvider;
+    if (same && filled) {
+      photosReused += 1;
+      continue;
+    }
+    if (filled) {
+      photosConflict += 1;
+      continue;
+    }
+    const updated = await db.query<Array<{ subject_id: string }>>(
+      `UPDATE calibration.photograph
+          SET mime_type = $4,
+              size_bytes = $5,
+              asset_version = $6,
+              delivery_type = $7,
+              storage_provider = $8
+        WHERE subject_id = $1
+          AND photo_id = $2
+          AND content_sha256 = $3
+          AND asset_public_id = $9
+          AND storage_status = 'verified'
+          AND mime_type IS NULL
+          AND size_bytes IS NULL
+          AND asset_version IS NULL
+          AND delivery_type IS NULL
+          AND storage_provider IS NULL
+          AND subject_id IN (
+            SELECT subject_id FROM calibration.source_document WHERE record_class = 'human_verified'
+          )
+        RETURNING subject_id`,
+      [
+        item.photo.subjectId,
+        item.photo.photoId,
+        item.photo.contentSha256,
+        locator.mimeType,
+        locator.sizeBytes,
+        locator.assetVersion,
+        locator.deliveryType,
+        locator.storageProvider,
+        locator.assetPublicId,
+      ],
+    );
+    if (updated.length === 1) photosUpdated += 1;
+    else photosConflict += 1;
+  }
+  return { sourcesStored, sourcesReused, photosUpdated, photosReused, photosSkipped, photosConflict };
+}
+
+export async function applyHumanReadProjection(
+  env: NodeJS.ProcessEnv,
+  source: ReadOnlyArchive,
+  db: SqlRunner,
+  githubRevision: string,
+): Promise<{
+  reader: 'github';
+  writer: 'github';
+  githubWrites: 0;
+  photoDownloads: 0;
+  fingerprint: string;
+  sourcesStored: number;
+  sourcesReused: number;
+  photosUpdated: number;
+  photosReused: number;
+  photosSkipped: number;
+  photosConflict: number;
+}> {
+  if (!readProjectionIsOpen(env)) {
+    throw new Error('calibration relational: la proyección de lectura no está autorizada.');
+  }
+  const stores = resolveCalibrationStores(env);
+  if (stores.read !== 'github' || stores.write !== 'github') {
+    throw new Error('calibration relational: la proyección solo corre con lectura y escritura en GitHub.');
+  }
+  const before = await projectHumanCorpus(db);
+  const cutMatches = githubRevision === before.storedRevision
+    && githubRevision === STAGING_HUMAN_REVISION
+    && before.fingerprint === STAGING_HUMAN_FINGERPRINT
+    && before.syntheticBand === 0
+    && before.channels.af === HUMAN_CORPUS_CONTRACT.af
+    && before.channels.rq === HUMAN_CORPUS_CONTRACT.rq
+    && before.channels.cq === HUMAN_CORPUS_CONTRACT.cq;
+  if (!cutMatches) {
+    throw new Error('calibration relational: la proyección se detiene porque el corte humano cambió.');
+  }
+  await applyReadProjectionSchema(db);
+  const photographs = await db.query<Array<{
+    subject_id: string;
+    photo_id: string;
+    content_sha256: string;
+    storage_status: string;
+    asset_public_id: string | null;
+    asset_version: number | null;
+    mime_type: HumanPhotograph['mimeType'];
+    size_bytes: number | null;
+    delivery_type: string | null;
+    storage_provider: string | null;
+  }>>(
+    `SELECT p.subject_id, p.photo_id, p.content_sha256, p.storage_status, p.asset_public_id, p.asset_version,
+            p.mime_type, p.size_bytes, p.delivery_type, p.storage_provider
+       FROM calibration.photograph p
+       JOIN calibration.source_document d ON d.subject_id = p.subject_id
+      WHERE d.record_class = 'human_verified'
+      ORDER BY p.subject_id, p.photo_id`,
+  );
+  const plan = await prepareHumanReadProjection(source, photographs.map(photographRow));
+  await db.query('BEGIN');
+  try {
+    const written = await writeHumanReadProjection(db, plan);
+    const after = await projectHumanCorpus(db);
+    if (after.fingerprint !== before.fingerprint) {
+      throw new Error('calibration relational: la proyección no puede cambiar la huella de los documentos.');
+    }
+    await db.query('COMMIT');
+    return {
+      reader: 'github',
+      writer: 'github',
+      githubWrites: 0,
+      photoDownloads: 0,
+      fingerprint: after.fingerprint,
+      ...written,
+    };
+  } catch (err) {
+    await db.query('ROLLBACK');
+    throw err;
+  }
+}
+
+async function applyReadProjectionSchema(db: SqlRunner): Promise<void> {
+  const sql = readFileSync(join(__dirname, '004_calibration_read_projection.sql'), 'utf8');
+  for (const statement of sql.split(';')) {
+    const command = statement.trim();
+    if (!command || !/\b(ALTER|CREATE)\b/i.test(command)) continue;
+    await db.query(command);
+  }
+}
+
+function photographRow(row: {
+  subject_id: string;
+  photo_id: string;
+  content_sha256: string;
+  storage_status: string;
+  asset_public_id: string | null;
+  asset_version: number | null;
+  mime_type: HumanPhotograph['mimeType'];
+  size_bytes: number | null;
+  delivery_type: string | null;
+  storage_provider: string | null;
+}): HumanPhotograph {
+  return {
+    subjectId: row.subject_id,
+    photoId: row.photo_id,
+    contentSha256: row.content_sha256,
+    storageStatus: row.storage_status,
+    assetPublicId: row.asset_public_id,
+    assetVersion: row.asset_version == null ? null : Number(row.asset_version),
+    mimeType: row.mime_type,
+    sizeBytes: row.size_bytes == null ? null : Number(row.size_bytes),
+    deliveryType: row.delivery_type,
+    storageProvider: row.storage_provider,
+  };
 }

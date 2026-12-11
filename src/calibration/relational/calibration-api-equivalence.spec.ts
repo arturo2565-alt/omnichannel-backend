@@ -5,6 +5,7 @@ import {
   STAGING_HUMAN_FINGERPRINT,
   STAGING_HUMAN_REVISION,
   annotationStateCounts,
+  applyHumanReadProjection,
   archiveFromHumanSnapshot,
   captureCentroResponse,
   certifyHumanEquivalence,
@@ -13,9 +14,13 @@ import {
   explicitQuotedTotal,
   filesOfHumanSnapshot,
   inventoryMatchesHumanCorpus,
+  photographLocator,
+  prepareHumanReadProjection,
   projectHumanCorpus,
+  readProjectionIsOpen,
   summaryPendingCases,
   summaryPhotoCount,
+  writeHumanReadProjection,
   type HumanInventory,
   type HumanReadSnapshot,
 } from './calibration-api-equivalence';
@@ -108,7 +113,7 @@ function repair(id: string) {
   };
 }
 
-function commercial(id: string, revision: number) {
+function commercial(id: string, revision: number, opportunityKey = 'jetta-pintura') {
   return {
     schema_version: '1.0.0',
     quote_id: id,
@@ -116,7 +121,7 @@ function commercial(id: string, revision: number) {
     source: {
       kind: 'autofix_human_commercial_quote',
       source_case_key: `fuente-${id}`,
-      opportunity_key: 'jetta-pintura',
+      opportunity_key: opportunityKey,
       prior_quote_id: revision === 1 ? null : 'CQ-000001',
       quoted_at: null,
     },
@@ -450,5 +455,149 @@ describe('equivalencia de API del lector PostgreSQL', () => {
       await captureCentroResponse(archiveFromHumanSnapshot(source), { endpoint: 'case', caseId: 'AF-000010' }),
     );
     expect(divergences.some((item) => item.folio === 'AF-000010' && item.field.endsWith('status'))).toBe(true);
+  });
+
+  it('conserva el orden del índice comercial y no duplica las fotos del catálogo', async () => {
+    const source = snapshot();
+    source.documents[4].original = commercial('CQ-000001', 1, 'zeta');
+    source.documents[5].original = commercial('CQ-000002', 1, 'alfa');
+    const commercialIndex = JSON.stringify({
+      opportunities: {
+        zeta: { quote_ids: ['CQ-000002'] },
+        alfa: { quote_ids: ['CQ-000001'] },
+      },
+    });
+    const evidenceIndex = JSON.stringify({
+      commercial: {},
+      repairs: { 'RQ-000001': { verified: 3, pending: 0 } },
+    });
+    source.sources = {
+      'data/commercial/index.json': commercialIndex,
+      'data/evidence/index.json': evidenceIndex,
+      'data/repairs/index.json': JSON.stringify({ opportunities: { 'jetta-reparacion': { quote_ids: ['RQ-000001'] } } }),
+    };
+    source.evidence = null;
+    const files = filesOfHumanSnapshot(source);
+    expect(files['data/commercial/index.json']).toBe(commercialIndex);
+    expect(Object.keys(files).filter((path) => path.startsWith('data/photos/'))).toEqual(['data/photos/AF-000010/IMG-000001.json']);
+    const postgres = archiveFromHumanSnapshot(source);
+    const opportunities = await captureCentroResponse(postgres, { endpoint: 'opportunities', query: { limit: '20' } }) as {
+      items: Array<{ headQuoteId: string }>;
+    };
+    expect(opportunities.items.map((item) => item.headQuoteId)).toEqual(['CQ-000002', 'CQ-000001']);
+    const summary = await captureCentroResponse(postgres, { endpoint: 'summary' }) as { evidence: { photoCount: number }; pending: { caseCount: number } };
+    expect(summary.evidence.photoCount).toBe(4);
+    expect(summary.pending.caseCount).toBe(1);
+  });
+
+  it('no marca verificada una fotografía que solo tiene SHA-256', () => {
+    const manifest = {
+      photo_id: 'IMG-000001',
+      case_id: 'AF-000010',
+      content_sha256: sha,
+      storage_status: 'verified',
+      asset_public_id: `pegazuz_calibration/AF-000010/${sha.slice(0, 32)}`,
+    };
+    expect(photographLocator(manifest, 'AF-000010', 'IMG-000001', sha, manifest.asset_public_id)).toBeNull();
+    const complete = {
+      ...manifest,
+      storage_provider: 'cloudinary',
+      asset_version: 2,
+      delivery_type: 'authenticated',
+      mime_type: 'image/jpeg',
+      size_bytes: 1200,
+    };
+    expect(photographLocator(complete, 'AF-000010', 'IMG-000001', sha, complete.asset_public_id)?.assetVersion).toBe(2);
+    expect(photographLocator({ ...complete, content_sha256: 'cd'.repeat(32) }, 'AF-000010', 'IMG-000001', sha, complete.asset_public_id)).toBeNull();
+  });
+
+  it('no escribe la proyección si el corte cambió y no abre la copia humana', async () => {
+    expect(readProjectionIsOpen({})).toBe(false);
+    expect(readProjectionIsOpen({
+      PEGAZUZ_ENV: 'staging',
+      CALIBRATION_READ_PROJECTION: 'yes',
+      CALIBRATION_READ_PROJECTION_CONFIRMED: 'github-readonly',
+      CALIBRATION_PG_HUMAN_COPY: 'yes',
+      CALIBRATION_HUMAN_COPY_CONFIRMED: 'github-readonly',
+      DB_SYNCHRONIZE: 'false',
+    })).toBe(false);
+    const open = {
+      PEGAZUZ_ENV: 'staging',
+      CALIBRATION_READ_PROJECTION: 'yes',
+      CALIBRATION_READ_PROJECTION_CONFIRMED: 'github-readonly',
+      DB_SYNCHRONIZE: 'false',
+      CALIBRATION_READ_STORE: 'github',
+      CALIBRATION_WRITE_STORE: 'github',
+      RAILWAY_ENVIRONMENT_NAME: 'staging',
+      RAILWAY_SERVICE_NAME: 'pegazuz-backend-staging',
+    };
+    expect(readProjectionIsOpen(open)).toBe(true);
+    const calls: string[] = [];
+    const db = {
+      async query(sql: string) {
+        calls.push(sql);
+        if (sql.includes('copy_batch')) return [{ github_revision: STAGING_HUMAN_REVISION }];
+        return [{ subject_id: 'AF-000001', channel: 'af', corpus: 'human', document_sha256: sha }];
+      },
+    };
+    await expect(applyHumanReadProjection(open, { async read() { return null; } }, db, STAGING_HUMAN_REVISION)).rejects.toThrow(/corte humano/);
+    expect(calls.some((sql) => /INSERT|UPDATE|CREATE|ALTER/i.test(sql))).toBe(false);
+  });
+
+  it('guarda el índice original y completa el manifiesto sin tocar el documento', async () => {
+    const photo = {
+      ...snapshot().photographs[0],
+      assetVersion: null,
+      mimeType: null,
+      sizeBytes: null,
+      deliveryType: null,
+      storageProvider: null,
+    };
+    const commercialIndex = '{"opportunities":{"zeta":{"quote_ids":["CQ-000002"]},"alfa":{"quote_ids":["CQ-000001"]}}}';
+    let downloads = 0;
+    const prepared = await prepareHumanReadProjection({
+      async read(path: string) {
+        if (path === 'data/commercial/index.json') return commercialIndex;
+        if (path === 'data/repairs/index.json') return '{"opportunities":{}}';
+        if (path === 'data/evidence/index.json') return '{"commercial":{},"repairs":{"RQ-000001":{"verified":3,"pending":0}}}';
+        if (path === 'data/photos/AF-000010/IMG-000001.json') {
+          return JSON.stringify({
+            photo_id: 'IMG-000001',
+            case_id: 'AF-000010',
+            content_sha256: sha,
+            storage_status: 'verified',
+            storage_provider: 'cloudinary',
+            asset_public_id: photo.assetPublicId,
+            asset_version: 4,
+            delivery_type: 'authenticated',
+            mime_type: 'image/jpeg',
+            size_bytes: 1323544,
+          });
+        }
+        return null;
+      },
+      async photo() {
+        downloads += 1;
+        return Buffer.from('imagen');
+      },
+    } as { read(path: string): Promise<string | null>; photo(): Promise<Buffer> }, [photo]);
+    expect(downloads).toBe(0);
+    expect(prepared.sources['data/commercial/index.json']).toBe(commercialIndex);
+    expect(prepared.photographs[0].locator?.sizeBytes).toBe(1323544);
+    const calls: Array<{ sql: string; params?: unknown[] }> = [];
+    const written = await writeHumanReadProjection({
+      async query(sql: string, params?: unknown[]) {
+        calls.push({ sql, params });
+        if (sql.includes('SELECT body FROM calibration.read_source')) return [];
+        if (sql.includes('UPDATE calibration.photograph')) return [{ subject_id: 'AF-000010' }];
+        if (/source_document/i.test(sql) && /UPDATE/i.test(sql)) throw new Error('document-write');
+        return [];
+      },
+    }, prepared);
+    expect(written.photosUpdated).toBe(1);
+    expect(written.sourcesStored).toBe(3);
+    expect(calls.some((call) => call.sql.includes('UPDATE calibration.source_document'))).toBe(false);
+    expect(calls.some((call) => call.sql.includes('SET storage_status'))).toBe(false);
+    expect(calls.some((call) => call.params?.[1] === commercialIndex)).toBe(true);
   });
 });
