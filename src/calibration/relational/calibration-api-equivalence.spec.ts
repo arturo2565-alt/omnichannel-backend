@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import type { CalibrationArchive } from '../calibration-query';
 import {
+  CENTRO_SHADOW_READS,
   HUMAN_CORPUS_CONTRACT,
   STAGING_HUMAN_FINGERPRINT,
   STAGING_HUMAN_REVISION,
+  classifyHumanFreshness,
   annotationStateCounts,
   applyHumanReadProjection,
   archiveFromHumanSnapshot,
@@ -24,6 +26,13 @@ import {
   type HumanInventory,
   type HumanReadSnapshot,
 } from './calibration-api-equivalence';
+import {
+  compareServedContract,
+  finishCalibrationRead,
+  observeServedCalibrationShadow,
+  planShadowActivation,
+  resetShadowObservation,
+} from './calibration-shadow';
 
 const sha = 'ab'.repeat(32);
 const actor = 'cd'.repeat(32);
@@ -599,5 +608,118 @@ describe('equivalencia de API del lector PostgreSQL', () => {
     expect(calls.some((call) => call.sql.includes('UPDATE calibration.source_document'))).toBe(false);
     expect(calls.some((call) => call.sql.includes('SET storage_status'))).toBe(false);
     expect(calls.some((call) => call.params?.[1] === commercialIndex)).toBe(true);
+  });
+});
+
+describe('sombra preparada sin activar', () => {
+  const shadowEnv = {
+    PEGAZUZ_ENV: 'staging',
+    CALIBRATION_READ_STORE: 'shadow',
+    CALIBRATION_WRITE_STORE: 'github',
+    DB_SYNCHRONIZE: 'false',
+  };
+  const current = {
+    githubRevision: STAGING_HUMAN_REVISION,
+    storedRevision: STAGING_HUMAN_REVISION,
+    fingerprint: STAGING_HUMAN_FINGERPRINT,
+    syntheticBand: 0,
+    channels: { af: 54, rq: 5, cq: 11 },
+  };
+
+  beforeEach(() => resetShadowObservation());
+
+  it('cubre las 16 lecturas y deja la activación cerrada', () => {
+    expect(CENTRO_SHADOW_READS).toHaveLength(16);
+    expect(planShadowActivation()).toMatchObject({
+      activate: false,
+      read: 'github',
+      write: 'github',
+      whenAuthorized: { value: 'shadow', response: 'github', postgres: 'compare_only', copy: false, production: false },
+    });
+  });
+
+  it('marca un corte nuevo como pendiente de sincronización y no lo copia', () => {
+    const moved = classifyHumanFreshness({ ...current, githubRevision: 'a'.repeat(40) });
+    expect(moved.status).toBe('sync_pending');
+    expect(moved.copy).toBe(false);
+    expect(classifyHumanFreshness({ ...current, fingerprint: 'b'.repeat(64) }).status).toBe('drift');
+    expect(classifyHumanFreshness({ ...current, syntheticBand: 1 }).status).toBe('drift');
+    expect(classifyHumanFreshness(current).status).toBe('current');
+    const compared = compareServedContract(
+      { endpoint: 'summary' },
+      { evidence: { photoCount: 123 }, contact: 'persona@example.com' },
+      { evidence: { photoCount: 120 }, contact: 'otra@example.com' },
+      moved,
+    );
+    expect(compared.reason).toBe('sync_pending');
+    expect(compared.equivalent).toBe(false);
+    expect(compared.sample).toEqual([]);
+    const drifted = compareServedContract(
+      { endpoint: 'summary' },
+      { evidence: { photoCount: 123 }, contact: 'persona@example.com' },
+      { evidence: { photoCount: 120 }, contact: 'otra@example.com' },
+      classifyHumanFreshness(current),
+    );
+    expect(drifted.reason).toBe('drift');
+    expect(JSON.stringify(drifted.sample)).not.toContain('@');
+    expect(drifted.sample?.some((item) => item.field === 'evidence.photoCount')).toBe(true);
+  });
+
+  it('con el lector en GitHub no observa y un error de PostgreSQL conserva la respuesta', async () => {
+    let calls = 0;
+    const served = await finishCalibrationRead({ CALIBRATION_READ_STORE: 'github' }, { ok: true }, async () => {
+      calls += 1;
+      return compareServedContract({ endpoint: 'summary' }, {}, {}, classifyHumanFreshness(current));
+    });
+    expect(calls).toBe(0);
+    expect(served).toEqual({ body: { ok: true }, shadow: null });
+    const failed = await finishCalibrationRead(shadowEnv, { ok: true }, async () => {
+      throw new Error('postgres://secret@db.railway.internal/railway');
+    });
+    expect(failed.body).toEqual({ ok: true });
+    expect(failed.shadow?.reason).toBe('unavailable');
+  });
+
+  it('reutiliza la comparación, limita la concurrencia y no vuelve a leer GitHub', async () => {
+    let queries = 0;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const db = {
+      async query(sql: string) {
+        queries += 1;
+        if (sql.includes('copy_batch')) return [{ github_revision: 'c'.repeat(40) }];
+        await gate;
+        return [{ subject_id: 'AF-000001', channel: 'af', corpus: 'human', document_sha256: 'ab'.repeat(32) }];
+      },
+    };
+    const served = { request: { endpoint: 'summary' as const }, body: { evidence: { photoCount: 123 } } };
+    const first = observeServedCalibrationShadow(shadowEnv, served, { db, revision: 'c'.repeat(40), timeoutMs: 500 });
+    const second = await observeServedCalibrationShadow(shadowEnv, served, { db, revision: 'c'.repeat(40), timeoutMs: 500 });
+    expect(second.reason).toBe('deferred');
+    expect(second.githubReads).toBe(0);
+    release();
+    const done = await first;
+    expect(done.reason).toBe('sync_pending');
+    expect(done.githubReads).toBe(0);
+    expect(queries).toBeGreaterThan(0);
+    const after = queries;
+    const cached = await observeServedCalibrationShadow(shadowEnv, served, { db, revision: 'c'.repeat(40), timeoutMs: 500 });
+    expect(cached.reason).toBe('sync_pending');
+    expect(queries).toBe(after);
+  });
+
+  it('suelta la respuesta si PostgreSQL no contesta a tiempo', async () => {
+    const pending: Array<(rows: unknown[]) => void> = [];
+    const db = { query: () => new Promise<unknown[]>((resolve) => { pending.push(resolve); }) };
+    const started = Date.now();
+    const report = await observeServedCalibrationShadow(
+      shadowEnv,
+      { request: { endpoint: 'case', caseId: 'AF-000001' }, body: { id: 'AF-000001' } },
+      { db, revision: STAGING_HUMAN_REVISION, timeoutMs: 30 },
+    );
+    for (const resolve of pending) resolve([]);
+    expect(report.reason).toBe('unavailable');
+    expect(report.served).toBe('github');
+    expect(Date.now() - started).toBeLessThan(500);
   });
 });

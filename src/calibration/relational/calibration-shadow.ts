@@ -5,7 +5,16 @@ import {
   resolveCalibrationStores,
   type SqlRunner,
 } from './calibration-relational';
-import { projectHumanCorpus } from './calibration-api-equivalence';
+import {
+  archiveFromHumanSnapshot,
+  captureCentroResponse,
+  classifyHumanFreshness,
+  diffCalibrationPayloads,
+  loadHumanReadSnapshot,
+  projectHumanCorpus,
+  type CentroRequest,
+  type HumanFreshness,
+} from './calibration-api-equivalence';
 
 /**
  * La sombra compara colecciones y deja la respuesta en GitHub.
@@ -31,7 +40,7 @@ export type CorpusProjection = {
 export type ShadowReport = {
   served: 'github';
   equivalent: boolean;
-  reason: 'match' | 'drift' | 'coverage' | 'synthetic_only' | 'human_copy_required' | 'unavailable';
+  reason: 'match' | 'drift' | 'coverage' | 'synthetic_only' | 'human_copy_required' | 'unavailable' | 'sync_pending' | 'deferred' | 'skipped';
   githubCases: number;
   postgresCases: number;
   differences: null | {
@@ -45,7 +54,53 @@ export type ShadowReport = {
     photographs: number;
     approvals: number;
   };
+  fieldCount?: number;
+  sample?: Array<{ endpoint: string; folio: string | null; field: string }>;
+  githubReads?: number;
 };
+
+export const SHADOW_OBSERVATION_LIMITS = {
+  concurrency: 1,
+  timeoutMs: 1_500,
+  cacheMs: 30_000,
+  sampleFields: 12,
+} as const;
+
+export function planShadowActivation(): {
+  activate: false;
+  read: 'github';
+  write: 'github';
+  whenAuthorized: {
+    flag: 'CALIBRATION_READ_STORE';
+    value: 'shadow';
+    write: 'github';
+    response: 'github';
+    postgres: 'compare_only';
+    copy: false;
+    production: false;
+  };
+  limits: typeof SHADOW_OBSERVATION_LIMITS;
+} {
+  return {
+    activate: false,
+    read: 'github',
+    write: 'github',
+    whenAuthorized: {
+      flag: 'CALIBRATION_READ_STORE',
+      value: 'shadow',
+      write: 'github',
+      response: 'github',
+      postgres: 'compare_only',
+      copy: false,
+      production: false,
+    },
+    limits: SHADOW_OBSERVATION_LIMITS,
+  };
+}
+
+export function skippedShadowReport(): ShadowReport {
+  return { served: 'github', equivalent: false, reason: 'skipped', githubCases: 0, postgresCases: 0, differences: null, fieldCount: 0, sample: [], githubReads: 0 };
+}
 
 const EMPTY_LISTS = {
   totals: {},
@@ -172,8 +227,7 @@ export function finishCalibrationRead<T>(
     return Promise.reject(err);
   }
   if (stores.read === 'github') return Promise.resolve({ body, shadow: null });
-  return observe()
-    .catch(() => unavailable(0, 0))
+  return withShadowBudget(observe().catch(() => unavailable(0, 0)))
     .then((shadow) => ({ body, shadow: shadow ?? unavailable(0, 0) }));
 }
 
@@ -233,6 +287,212 @@ export function assertShadowConnection(env: NodeJS.ProcessEnv, databaseUrl: stri
   ) {
     throw new Error('calibration relational: la sombra solo usa la red privada.');
   }
+}
+
+type ShadowDeps = {
+  db?: SqlRunner;
+  revision?: string | null;
+  now?: () => number;
+  timeoutMs?: number;
+};
+
+type ShadowCache = { at: number; key: string; report: ShadowReport };
+
+let shadowInflight = 0;
+let shadowCache: ShadowCache | null = null;
+let revisionCache: { at: number; sha: string } | null = null;
+
+export function resetShadowObservation(): void {
+  shadowInflight = 0;
+  shadowCache = null;
+  revisionCache = null;
+}
+
+export function compareServedContract(
+  request: CentroRequest,
+  githubBody: unknown,
+  postgresBody: unknown,
+  freshness: HumanFreshness,
+): ShadowReport {
+  const report: ShadowReport = {
+    served: 'github',
+    equivalent: false,
+    reason: 'drift',
+    githubCases: freshness.documents,
+    postgresCases: freshness.documents,
+    differences: null,
+    fieldCount: 0,
+    sample: [],
+    githubReads: 0,
+  };
+  if (freshness.status === 'sync_pending') return { ...report, reason: 'sync_pending' };
+  if (freshness.status === 'unavailable') return { ...report, reason: 'unavailable' };
+  if (freshness.status !== 'current') return report;
+  const found = diffCalibrationPayloads(request.endpoint, githubBody, postgresBody);
+  const sample = found.slice(0, SHADOW_OBSERVATION_LIMITS.sampleFields).map((item) => ({
+    endpoint: item.endpoint,
+    folio: item.folio,
+    field: item.field,
+  }));
+  return {
+    ...report,
+    equivalent: found.length === 0,
+    reason: found.length === 0 ? 'match' : 'drift',
+    fieldCount: found.length,
+    sample,
+  };
+}
+
+/**
+ * Compara la respuesta que GitHub ya entregó con la proyección humana.
+ * No vuelve a leer el expediente en GitHub y no copia documentos.
+ */
+export async function observeServedCalibrationShadow(
+  env: NodeJS.ProcessEnv,
+  served: { request: CentroRequest; body: unknown },
+  deps: ShadowDeps = {},
+): Promise<ShadowReport> {
+  const stores = resolveCalibrationStores(env);
+  if (stores.read !== 'shadow' || stores.write !== 'github') {
+    throw new Error('calibration relational: la sombra solo observa mientras GitHub escribe.');
+  }
+  if (String(env.PEGAZUZ_ENV ?? '').trim().toLowerCase() !== 'staging') {
+    throw new Error('calibration relational: la sombra solo se evalúa en staging.');
+  }
+  const now = deps.now ?? Date.now;
+  const key = JSON.stringify(served.request);
+  if (shadowCache && now() - shadowCache.at < SHADOW_OBSERVATION_LIMITS.cacheMs && shadowCache.key === key) {
+    return { ...shadowCache.report, githubReads: 0 };
+  }
+  if (shadowInflight >= SHADOW_OBSERVATION_LIMITS.concurrency) {
+    return { served: 'github', equivalent: false, reason: 'deferred', githubCases: 0, postgresCases: 0, differences: null, fieldCount: 0, sample: [], githubReads: 0 };
+  }
+  shadowInflight += 1;
+  let published: ShadowReport | null = null;
+  const finish = (report: ShadowReport): ShadowReport => {
+    if (published) return published;
+    published = report;
+    shadowInflight = Math.max(0, shadowInflight - 1);
+    if (report.reason !== 'unavailable' && report.reason !== 'deferred') {
+      shadowCache = { at: now(), key, report };
+    }
+    return report;
+  };
+  let client: { end(): Promise<void> } | null = null;
+  const work = observeServedOnce(env, served, deps, (opened) => { client = opened; })
+    .then(finish, () => finish(unavailable(0, 0)));
+  const timeoutMs = deps.timeoutMs ?? SHADOW_OBSERVATION_LIMITS.timeoutMs;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      void client?.end().catch(() => undefined);
+      resolve(finish(unavailable(0, 0)));
+    }, timeoutMs);
+    timer.unref?.();
+    void work.then((report) => {
+      clearTimeout(timer);
+      resolve(report);
+    });
+  });
+}
+
+async function observeServedOnce(
+  env: NodeJS.ProcessEnv,
+  served: { request: CentroRequest; body: unknown },
+  deps: ShadowDeps,
+  opened: (client: { end(): Promise<void> }) => void,
+): Promise<ShadowReport> {
+  const owned = !deps.db;
+  const db = deps.db ?? await openShadowDb(env, opened);
+  try {
+    const now = deps.now ?? Date.now;
+    let githubReads = 0;
+    let revision = deps.revision;
+    if (revision === undefined) {
+      const cached = revisionCache && now() - revisionCache.at < SHADOW_OBSERVATION_LIMITS.cacheMs
+        ? revisionCache.sha
+        : null;
+      if (cached) revision = cached;
+      else {
+        revision = await readOriginRevision(env);
+        githubReads = revision ? 1 : 0;
+        if (revision) revisionCache = { at: now(), sha: revision };
+      }
+    }
+    const corpus = await projectHumanCorpus(db);
+    const freshness = classifyHumanFreshness({
+      githubRevision: revision ?? null,
+      storedRevision: corpus.storedRevision,
+      fingerprint: corpus.fingerprint,
+      syntheticBand: corpus.syntheticBand,
+      channels: corpus.channels,
+    });
+    if (freshness.status !== 'current') {
+      return { ...compareServedContract(served.request, served.body, null, freshness), githubReads };
+    }
+    const snapshot = await loadHumanReadSnapshot(db);
+    const postgresBody = await captureCentroResponse(archiveFromHumanSnapshot(snapshot), served.request);
+    return { ...compareServedContract(served.request, served.body, postgresBody, freshness), githubReads };
+  } finally {
+    if (owned) await dbEnd(db);
+  }
+}
+
+async function openShadowDb(
+  env: NodeJS.ProcessEnv,
+  opened: (client: { end(): Promise<void> }) => void,
+): Promise<SqlRunner> {
+  assertShadowConnection(env, String(env.DATABASE_URL ?? ''));
+  const { Client } = await import('pg');
+  const url = String(env.DATABASE_URL ?? '');
+  const client = new Client({
+    connectionString: url,
+    ssl: migrationUsesSsl(url, env.DATABASE_SSL) ? { rejectUnauthorized: false } : false,
+  });
+  opened(client);
+  try {
+    await client.connect();
+  } catch (err) {
+    await client.end().catch(() => undefined);
+    throw redactShadowError(err, url);
+  }
+  return {
+    query: (sql, params) => client.query(sql, params ? [...params] : []).then((result) => result.rows),
+    end: () => client.end().catch(() => undefined),
+  } as SqlRunner & { end(): Promise<void> };
+}
+
+async function readOriginRevision(env: NodeJS.ProcessEnv): Promise<string | null> {
+  try {
+    const { readCalibrationRepositoryRevision } = await import('../calibration-query-source.js');
+    const sha = String(await readCalibrationRepositoryRevision(env)).trim().toLowerCase();
+    return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+function dbEnd(db: SqlRunner): Promise<void> {
+  const closer = (db as SqlRunner & { end?: () => Promise<void> }).end;
+  return closer ? closer.call(db) : Promise.resolve();
+}
+
+function redactShadowError(err: unknown, url: string): Error {
+  const message = err instanceof Error ? err.message : '';
+  return new Error(redactDatabaseUrl(message).replace(url, 'postgresql://***'));
+}
+
+function withShadowBudget(work: Promise<ShadowReport | null>): Promise<ShadowReport | null> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(unavailable(0, 0)), SHADOW_OBSERVATION_LIMITS.timeoutMs + 50);
+    timer.unref?.();
+    work.then((report) => {
+      clearTimeout(timer);
+      resolve(report);
+    }, () => {
+      clearTimeout(timer);
+      resolve(unavailable(0, 0));
+    });
+  });
 }
 
 function unavailable(githubCases: number, postgresCases: number): ShadowReport {

@@ -37,7 +37,8 @@ import {
 } from './calibration-query';
 import { liveCalibrationArchive } from './calibration-query-source';
 import { measureCalibrationRead, publicCalibrationSpan } from './calibration-read-meter';
-import { finishCalibrationRead, observeLiveCalibrationShadow } from './relational/calibration-shadow';
+import type { CentroRequest } from './relational/calibration-api-equivalence';
+import { finishCalibrationRead, observeServedCalibrationShadow, skippedShadowReport } from './relational/calibration-shadow';
 
 export class CalibrationQueryService {
   constructor(private readonly archive?: CalibrationArchive) {}
@@ -61,17 +62,17 @@ export class CalibrationQueryController {
 
   @Get('summary')
   summary(@CurrentUser() user: AuthenticatedUser) {
-    return this.run(user, 'summary', (archive) => readCalibrationSummary(archive));
+    return this.run(user, 'summary', (archive) => readCalibrationSummary(archive), { endpoint: 'summary' });
   }
 
   @Get('cases')
   cases(@CurrentUser() user: AuthenticatedUser, @Query() query: QueryList) {
-    return this.run(user, 'cases', (archive) => listCalibrationCases(archive, query));
+    return this.run(user, 'cases', (archive) => listCalibrationCases(archive, query), { endpoint: 'cases', query });
   }
 
   @Get('cases/:caseId')
   caseDetail(@CurrentUser() user: AuthenticatedUser, @Param('caseId') caseId: string) {
-    return this.run(user, 'case', (archive) => readCalibrationCase(archive, caseId));
+    return this.run(user, 'case', (archive) => readCalibrationCase(archive, caseId), { endpoint: 'case', caseId });
   }
 
   @Get('cases/:caseId/photos/:photoId')
@@ -88,12 +89,12 @@ export class CalibrationQueryController {
 
   @Get('opportunities')
   opportunities(@CurrentUser() user: AuthenticatedUser, @Query() query: QueryList) {
-    return this.run(user, 'opportunities', (archive) => listCalibrationOpportunities(archive, query));
+    return this.run(user, 'opportunities', (archive) => listCalibrationOpportunities(archive, query), { endpoint: 'opportunities', query });
   }
 
   @Get('quotes/:quoteId')
   quote(@CurrentUser() user: AuthenticatedUser, @Param('quoteId') quoteId: string) {
-    return this.run(user, 'quote', (archive) => readCalibrationQuote(archive, quoteId));
+    return this.run(user, 'quote', (archive) => readCalibrationQuote(archive, quoteId), { endpoint: 'quote', quoteId });
   }
 
   @Get('quotes/:quoteId/evidence')
@@ -120,7 +121,7 @@ export class CalibrationQueryController {
 
   @Get('repair-work')
   repairWork(@CurrentUser() user: AuthenticatedUser, @Query() query: QueryList) {
-    return this.run(user, 'repair-work', (archive) => listCalibrationRepairWork(archive, query));
+    return this.run(user, 'repair-work', (archive) => listCalibrationRepairWork(archive, query), { endpoint: 'repair-work', query });
   }
 
   @Get('severity')
@@ -136,7 +137,7 @@ export class CalibrationQueryController {
 
   @Get('repairs/:quoteId')
   repair(@CurrentUser() user: AuthenticatedUser, @Param('quoteId') quoteId: string) {
-    return this.run(user, 'repair', (archive) => readCalibrationRepair(archive, quoteId));
+    return this.run(user, 'repair', (archive) => readCalibrationRepair(archive, quoteId), { endpoint: 'repair', quoteId });
   }
 
   @Get('repairs/:quoteId/evidence')
@@ -156,7 +157,12 @@ export class CalibrationQueryController {
     return new StreamableFile(image.bytes, { type: image.mime, disposition: 'inline' });
   }
 
-  private async run<T>(user: AuthenticatedUser, endpoint: string, work: (archive: CalibrationArchive) => Promise<T>): Promise<T> {
+  private async run<T>(
+    user: AuthenticatedUser,
+    endpoint: string,
+    work: (archive: CalibrationArchive) => Promise<T>,
+    request?: CentroRequest,
+  ): Promise<T> {
     const started = Date.now();
     try {
       const access = calibrationQueryAccess(process.env, user);
@@ -164,7 +170,9 @@ export class CalibrationQueryController {
       if (access === 'forbidden') throw new CalibrationQueryError('forbidden');
       const measured = await measureCalibrationRead(() => work(this.archive.open(process.env)));
       const finished = await finishCalibrationRead(process.env, measured.result, () => (
-        observeLiveCalibrationShadow(process.env, this.archive.open(process.env))
+        request
+          ? observeServedCalibrationShadow(process.env, { request, body: measured.result })
+          : Promise.resolve(skippedShadowReport())
       ));
       this.logger.log(JSON.stringify({
         event: 'calibration_read',
@@ -181,7 +189,9 @@ export class CalibrationQueryController {
           reason: finished.shadow.reason,
           githubCases: finished.shadow.githubCases,
           postgresCases: finished.shadow.postgresCases,
-          differences: finished.shadow.differences,
+          fieldCount: finished.shadow.fieldCount ?? 0,
+          sample: finished.shadow.sample ?? [],
+          githubReads: finished.shadow.githubReads ?? 0,
         }));
       }
       return finished.body;

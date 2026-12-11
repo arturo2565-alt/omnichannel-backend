@@ -301,6 +301,72 @@ export function certifyHumanEquivalence(input: {
   return { reader: 'github', equivalent: true, reason: 'match', divergences: [] };
 }
 
+/** Las 16 lecturas certificadas. La sombra compara la que ya se sirvió; no las vuelve a pedir a GitHub. */
+export const CENTRO_SHADOW_READS = [
+  'summary',
+  'cases?limit=20',
+  'repair-work?limit=20',
+  'opportunities?limit=20',
+  'cases?q=jetta',
+  'repair-work?q=jetta',
+  'opportunities?q=jetta',
+  'cases?q=jetta&archive=archived_private',
+  'case AF-000001',
+  'case AF-000032',
+  'case AF-000050',
+  'repair RQ-000001',
+  'quote CQ-000001',
+  'quote CQ-000009',
+  'cases?cursor',
+  'repair-work?cursor',
+] as const;
+
+export type HumanFreshness = {
+  status: 'current' | 'sync_pending' | 'drift' | 'unavailable';
+  copy: false;
+  githubRevision: string | null;
+  storedRevision: string | null;
+  fingerprint: string | null;
+  syntheticBand: number;
+  channels: { af: number; rq: number; cq: number };
+  documents: number;
+};
+
+/**
+ * Un commit posterior al corte puede traer expedientes o anotaciones.
+ * Eso queda pendiente de sincronización. Esta función no copia nada.
+ */
+export function classifyHumanFreshness(input: {
+  githubRevision: string | null;
+  storedRevision: string | null;
+  fingerprint: string;
+  syntheticBand: number;
+  channels: { af: number; rq: number; cq: number };
+}): HumanFreshness {
+  const documents = input.channels.af + input.channels.rq + input.channels.cq;
+  const report: HumanFreshness = {
+    status: 'unavailable',
+    copy: false,
+    githubRevision: input.githubRevision,
+    storedRevision: input.storedRevision,
+    fingerprint: input.fingerprint,
+    syntheticBand: input.syntheticBand,
+    channels: input.channels,
+    documents,
+  };
+  if (!input.githubRevision || !input.storedRevision) return report;
+  if (input.githubRevision !== input.storedRevision || input.githubRevision !== STAGING_HUMAN_REVISION) {
+    return { ...report, status: 'sync_pending' };
+  }
+  const channelsMatch = input.channels.af === HUMAN_CORPUS_CONTRACT.af
+    && input.channels.rq === HUMAN_CORPUS_CONTRACT.rq
+    && input.channels.cq === HUMAN_CORPUS_CONTRACT.cq;
+  if (input.fingerprint !== STAGING_HUMAN_FINGERPRINT || input.syntheticBand !== 0 || !channelsMatch) {
+    return { ...report, status: 'drift' };
+  }
+  return { ...report, status: 'current' };
+}
+
 export async function projectHumanCorpus(db: SqlRunner): Promise<HumanCorpusProjection> {
   const [documents, batch] = await Promise.all([
     db.query<DocumentRow[]>(HUMAN_DOCUMENTS_SQL),
