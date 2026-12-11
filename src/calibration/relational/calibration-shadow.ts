@@ -8,11 +8,14 @@ import {
 import {
   archiveFromHumanSnapshot,
   captureCentroResponse,
+  certifyHumanCoverage,
   classifyHumanFreshness,
   diffCalibrationPayloads,
+  evaluatePostgresCoverage,
   loadHumanReadSnapshot,
   projectHumanCorpus,
   type CentroRequest,
+  type CoverageDecision,
   type HumanFreshness,
 } from './calibration-api-equivalence';
 
@@ -215,20 +218,68 @@ export function finishCalibrationRead<T>(
   env: NodeJS.ProcessEnv,
   body: T,
   observe: () => Promise<ShadowReport | null>,
+  coverage?: CoverageDecision | null,
 ): Promise<{ body: T; shadow: ShadowReport | null }> {
   let stores: ReturnType<typeof resolveCalibrationStores>;
   try {
     stores = resolveCalibrationStores(env);
   } catch (err) {
-    const message = err instanceof Error ? err.message : '';
-    if (message.includes('cobertura')) {
-      return Promise.reject(err);
-    }
     return Promise.reject(err);
+  }
+  if (stores.read === 'postgres') {
+    const decision = coverage ?? certifyHumanCoverage({
+      githubRevision: null,
+      storedRevision: null,
+      fingerprint: null,
+      channels: null,
+      syntheticBand: null,
+      sync: null,
+      contractsEquivalent: null,
+    });
+    if (!decision.open) {
+      return Promise.reject(new Error(`calibration relational: cobertura ${decision.reason}.`));
+    }
+    return Promise.resolve({ body, shadow: null });
   }
   if (stores.read === 'github') return Promise.resolve({ body, shadow: null });
   return withShadowBudget(observe().catch(() => unavailable(0, 0)))
     .then((shadow) => ({ body, shadow: shadow ?? unavailable(0, 0) }));
+}
+
+export async function openCertifiedPostgresArchive(
+  env: NodeJS.ProcessEnv,
+): Promise<CalibrationArchive> {
+  const stores = resolveCalibrationStores(env);
+  if (stores.read !== 'postgres' || stores.write !== 'github') {
+    throw new Error('calibration relational: cobertura unavailable.');
+  }
+  assertShadowConnection(env, String(env.DATABASE_URL ?? ''));
+  const { readCalibrationRepositoryRevision } = await import('../calibration-query-source.js');
+  const { Client } = await import('pg');
+  const url = String(env.DATABASE_URL ?? '');
+  const client = new Client({
+    connectionString: url,
+    ssl: migrationUsesSsl(url, env.DATABASE_SSL) ? { rejectUnauthorized: false } : false,
+  });
+  try {
+    await client.connect();
+    const db: SqlRunner = {
+      query: (sql, params) => client.query(sql, params ? [...params] : []).then((result) => result.rows),
+    };
+    let revision: string | null = null;
+    try {
+      revision = String(await readCalibrationRepositoryRevision(env)).trim().toLowerCase();
+    } catch {
+      revision = null;
+    }
+    const decision = await evaluatePostgresCoverage(db, revision);
+    if (!decision.open) {
+      throw new Error(`calibration relational: cobertura ${decision.reason}.`);
+    }
+    return archiveFromHumanSnapshot(await loadHumanReadSnapshot(db));
+  } finally {
+    await client.end().catch(() => undefined);
+  }
 }
 
 export async function observeLiveCalibrationShadow(

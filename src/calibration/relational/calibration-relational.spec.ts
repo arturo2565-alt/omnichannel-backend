@@ -171,10 +171,17 @@ describe('banderas de la migración relacional', () => {
       CALIBRATION_READ_STORE: 'shadow',
       CALIBRATION_WRITE_STORE: 'github',
     })).toEqual({ read: 'shadow', write: 'github' });
+    expect(resolveCalibrationStores({
+      PEGAZUZ_ENV: 'staging',
+      CALIBRATION_READ_STORE: 'postgres',
+      CALIBRATION_WRITE_STORE: 'github',
+    })).toEqual({ read: 'postgres', write: 'github' });
     expect(() => resolveCalibrationStores({
       PEGAZUZ_ENV: 'staging',
       CALIBRATION_READ_STORE: 'postgres',
-    })).toThrow(/cobertura/);
+      CALIBRATION_WRITE_STORE: 'postgres',
+      CALIBRATION_PG_WRITE: 'yes',
+    })).toThrow(/escritura en GitHub/);
     expect(() => assertDisposableCalibrationDatabase('postgres://db.railway.internal:5432/railway')).toThrow(/local/);
     expect(operationalCalibrationRollback()).toEqual({ read: 'github', write: 'github', dropSchema: false });
     expect(planHumanCopy()).toMatchObject({ execute: false, source: 'github-readonly', recordClass: 'human_verified' });
@@ -231,10 +238,10 @@ describe('banderas de la migración relacional', () => {
     expect(served.body).toEqual({ ok: true });
     expect(served.shadow).toMatchObject({ served: 'github', equivalent: false, reason: 'unavailable' });
     await expect(finishCalibrationRead(
-      { PEGAZUZ_ENV: 'staging', CALIBRATION_READ_STORE: 'postgres' },
+      { PEGAZUZ_ENV: 'staging', CALIBRATION_READ_STORE: 'postgres', CALIBRATION_WRITE_STORE: 'github' },
       { ok: true },
       async () => null,
-    )).rejects.toThrow(/cobertura/);
+    )).rejects.toThrow(/cobertura unavailable/);
   });
 });
 

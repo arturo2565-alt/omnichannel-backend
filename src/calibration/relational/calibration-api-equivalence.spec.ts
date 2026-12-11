@@ -10,22 +10,29 @@ import {
   applyHumanReadProjection,
   archiveFromHumanSnapshot,
   captureCentroResponse,
+  certifyHumanCoverage,
   certifyHumanEquivalence,
+  evaluatePostgresCoverage,
   diffCalibrationPayloads,
   explicitCommercialAmount,
   explicitQuotedTotal,
   filesOfHumanSnapshot,
   inventoryMatchesHumanCorpus,
   photographLocator,
+  planIncrementalSync,
+  planPostgresReadPilot,
+  postgresReadPilotIsOpen,
   prepareHumanReadProjection,
   projectHumanCorpus,
   readProjectionIsOpen,
+  rollbackCalibrationRead,
   summaryPendingCases,
   summaryPhotoCount,
   writeHumanReadProjection,
   type HumanInventory,
   type HumanReadSnapshot,
 } from './calibration-api-equivalence';
+import { resolveCalibrationStores } from './calibration-relational';
 import {
   compareServedContract,
   finishCalibrationRead,
@@ -721,5 +728,239 @@ describe('sombra preparada sin activar', () => {
     expect(report.reason).toBe('unavailable');
     expect(report.served).toBe('github');
     expect(Date.now() - started).toBeLessThan(500);
+  });
+});
+
+describe('piloto de lectura PostgreSQL', () => {
+  const synthetic = {
+    subjectId: 'AF-800001',
+    sourceCaseKey: 'synthetic:AF-800001',
+    documentSha256: 'aa'.repeat(32),
+    provenance: 'synthetic-lab',
+  };
+  const later = {
+    subjectId: 'AF-800002',
+    sourceCaseKey: 'synthetic:AF-800002',
+    documentSha256: 'bb'.repeat(32),
+    provenance: 'synthetic-lab',
+  };
+  const annotation = {
+    subjectId: 'AF-800002',
+    annotationKey: 'severity:zona',
+    bodySha256: 'cc'.repeat(32),
+  };
+
+  it('mantiene cerrada la variable del servicio y define el rollback', () => {
+    expect(postgresReadPilotIsOpen({
+      PEGAZUZ_ENV: 'staging',
+      CALIBRATION_READ_STORE: 'postgres',
+      CALIBRATION_WRITE_STORE: 'github',
+      CALIBRATION_PG_READ_PILOT: 'yes',
+    })).toBe(false);
+    expect(resolveCalibrationStores({
+      PEGAZUZ_ENV: 'staging',
+      CALIBRATION_READ_STORE: 'postgres',
+      CALIBRATION_WRITE_STORE: 'github',
+    })).toEqual({ read: 'postgres', write: 'github' });
+    expect(planPostgresReadPilot()).toMatchObject({
+      activate: false,
+      serviceChange: false,
+      read: 'shadow',
+      write: 'github',
+      rollback: ['shadow', 'github'],
+    });
+    expect(rollbackCalibrationRead('shadow')).toEqual({
+      read: 'shadow',
+      write: 'github',
+      pgWrite: false,
+      dualWrite: false,
+      copy: false,
+      dropSchema: false,
+    });
+    expect(rollbackCalibrationRead('github').read).toBe('github');
+  });
+
+  it('copia en el plan solo el sintético faltante y no lo presenta como actual', () => {
+    const pending = planIncrementalSync({
+      audience: 'synthetic',
+      githubRevision: 'rev-2',
+      storedRevision: 'rev-1',
+      githubDocuments: [synthetic, later, { ...synthetic, subjectId: 'AF-000001', sourceCaseKey: 'human:AF-000001' }],
+      storedDocuments: [synthetic],
+      githubAnnotations: [annotation],
+      storedAnnotations: [],
+    });
+    expect(pending.execute).toBe(false);
+    expect(pending.writesGithub).toBe(0);
+    expect(pending.dualWrite).toBe(false);
+    expect(pending.secondWriter).toBe(false);
+    expect(pending.status).toBe('sync_pending');
+    expect(pending.presentAsCurrent).toBe(false);
+    expect(pending.missingDocuments.map((item) => item.subjectId)).toEqual(['AF-800002']);
+    expect(pending.missingAnnotations).toEqual([annotation]);
+    expect(pending.preserves).toEqual(['source_case_key', 'document_sha256', 'provenance']);
+
+    const repeated = planIncrementalSync({
+      audience: 'synthetic',
+      githubRevision: 'rev-2',
+      storedRevision: 'rev-1',
+      githubDocuments: [synthetic, later],
+      storedDocuments: [synthetic],
+      githubAnnotations: [annotation],
+      storedAnnotations: [],
+    });
+    expect(repeated.missingDocuments).toEqual(pending.missingDocuments);
+
+    const current = planIncrementalSync({
+      audience: 'synthetic',
+      githubRevision: 'rev-2',
+      storedRevision: 'rev-2',
+      githubDocuments: [synthetic, later],
+      storedDocuments: [synthetic, later],
+      githubAnnotations: [annotation],
+      storedAnnotations: [annotation],
+    });
+    expect(current.status).toBe('current');
+    expect(current.presentAsCurrent).toBe(true);
+    expect(current.missingDocuments).toEqual([]);
+    expect(current.execute).toBe(false);
+  });
+
+  it('bloquea un SHA distinto y no trata el expediente humano como sintético', () => {
+    const blocked = planIncrementalSync({
+      audience: 'synthetic',
+      githubRevision: 'rev-2',
+      storedRevision: 'rev-2',
+      githubDocuments: [synthetic],
+      storedDocuments: [{ ...synthetic, documentSha256: 'dd'.repeat(32) }],
+      githubAnnotations: [],
+      storedAnnotations: [],
+    });
+    expect(blocked.status).toBe('blocked');
+    expect(blocked.presentAsCurrent).toBe(false);
+    expect(blocked.missingDocuments).toEqual([]);
+    expect(blocked.conflicts).toEqual(['AF-800001']);
+    expect(blocked.fallback).toBe('shadow');
+
+    const human = planIncrementalSync({
+      audience: 'human',
+      githubRevision: 'rev-2',
+      storedRevision: 'rev-2',
+      githubDocuments: [{ subjectId: 'AF-000010', sourceCaseKey: 'human:AF-000010', documentSha256: sha, provenance: 'human' }],
+      storedDocuments: [],
+      githubAnnotations: [],
+      storedAnnotations: [],
+    });
+    expect(human.missingDocuments.map((item) => item.subjectId)).toEqual(['AF-000010']);
+    expect(human.presentAsCurrent).toBe(false);
+  });
+});
+
+describe('cobertura de la lectura PostgreSQL', () => {
+  const document = {
+    subjectId: 'AF-000001',
+    sourceCaseKey: 'human:AF-000001',
+    documentSha256: sha,
+  };
+  const current = planIncrementalSync({
+    audience: 'human',
+    githubRevision: STAGING_HUMAN_REVISION,
+    storedRevision: STAGING_HUMAN_REVISION,
+    githubDocuments: [document],
+    storedDocuments: [document],
+    githubAnnotations: [],
+    storedAnnotations: [],
+  });
+  const certified = {
+    githubRevision: STAGING_HUMAN_REVISION,
+    storedRevision: STAGING_HUMAN_REVISION,
+    fingerprint: STAGING_HUMAN_FINGERPRINT,
+    channels: { af: 54, rq: 5, cq: 11 },
+    syntheticBand: 0,
+    sync: current,
+    contractsEquivalent: true,
+  };
+  const postgresEnv = {
+    PEGAZUZ_ENV: 'staging',
+    CALIBRATION_READ_STORE: 'postgres',
+    CALIBRATION_WRITE_STORE: 'github',
+  };
+
+  it('abre solo el corte certificado y nombra cada rechazo', () => {
+    expect(certifyHumanCoverage(certified)).toEqual({ open: true, reason: null });
+    expect(certifyHumanCoverage({ ...certified, githubRevision: 'ab'.repeat(20) }).reason).toBe('revision');
+    expect(certifyHumanCoverage({ ...certified, sync: planIncrementalSync({
+      audience: 'human',
+      githubRevision: STAGING_HUMAN_REVISION,
+      storedRevision: STAGING_HUMAN_REVISION,
+      githubDocuments: [document],
+      storedDocuments: [{ ...document, documentSha256: 'cd'.repeat(32) }],
+      githubAnnotations: [],
+      storedAnnotations: [],
+    }) }).reason).toBe('sha_conflict');
+    expect(certifyHumanCoverage({ ...certified, sync: planIncrementalSync({
+      audience: 'human',
+      githubRevision: STAGING_HUMAN_REVISION,
+      storedRevision: STAGING_HUMAN_REVISION,
+      githubDocuments: [document, { subjectId: 'RQ-000001', sourceCaseKey: 'human:RQ-000001', documentSha256: sha }],
+      storedDocuments: [document],
+      githubAnnotations: [],
+      storedAnnotations: [],
+    }) }).reason).toBe('missing_document');
+    expect(certifyHumanCoverage({ ...certified, sync: planIncrementalSync({
+      audience: 'human',
+      githubRevision: STAGING_HUMAN_REVISION,
+      storedRevision: STAGING_HUMAN_REVISION,
+      githubDocuments: [document],
+      storedDocuments: [document],
+      githubAnnotations: [{ subjectId: 'AF-000001', annotationKey: 'severity:proposed', bodySha256: sha }],
+      storedAnnotations: [],
+    }) }).reason).toBe('annotation_pending');
+    expect(certifyHumanCoverage({ ...certified, contractsEquivalent: false }).reason).toBe('incomplete_comparison');
+    expect(certifyHumanCoverage({ ...certified, syntheticBand: 1 }).reason).toBe('incomplete_comparison');
+    expect(certifyHumanCoverage({ ...certified, githubRevision: null }).reason).toBe('unavailable');
+  });
+
+  it('no cierra la cobertura por una anotación proposed ya sincronizada', () => {
+    const proposed = { subjectId: 'AF-000001', annotationKey: 'severity:proposed', bodySha256: sha };
+    const sync = planIncrementalSync({
+      audience: 'human',
+      githubRevision: STAGING_HUMAN_REVISION,
+      storedRevision: STAGING_HUMAN_REVISION,
+      githubDocuments: [document],
+      storedDocuments: [document],
+      githubAnnotations: [proposed],
+      storedAnnotations: [proposed],
+    });
+    expect(certifyHumanCoverage({ ...certified, sync })).toEqual({ open: true, reason: null });
+    expect(postgresReadPilotIsOpen(postgresEnv, { open: true, reason: null })).toBe(true);
+    expect(postgresReadPilotIsOpen({ ...postgresEnv, RAILWAY_SERVICE_NAME: 'omnichannel-backend' }, { open: true, reason: null })).toBe(false);
+  });
+
+  it('exige la certificación antes de devolver una respuesta postgres', async () => {
+    await expect(finishCalibrationRead(postgresEnv, { ok: true }, async () => null)).rejects.toThrow(/cobertura unavailable/);
+    const opened = await finishCalibrationRead(
+      postgresEnv,
+      { ok: true },
+      async () => { throw new Error('no-observa'); },
+      { open: true, reason: null },
+    );
+    expect(opened).toEqual({ body: { ok: true }, shadow: null });
+    const decision = await evaluatePostgresCoverage({
+      async query(sql: string) {
+        if (sql.includes('copy_batch')) return [{ github_revision: STAGING_HUMAN_REVISION }];
+        if (sql.includes('source_case_key')) {
+          return [{ subject_id: 'AF-000001', source_case_key: 'human:AF-000001', document_sha256: sha }];
+        }
+        if (sql.includes('annotation')) return [];
+        return [{ subject_id: 'AF-000001', channel: 'af', corpus: 'human', document_sha256: sha }];
+      },
+    }, STAGING_HUMAN_REVISION, {
+      annotations: [{ subjectId: 'AF-000001', annotationKey: 'severity:zona', bodySha256: sha }],
+    });
+    expect(decision).toEqual({ open: false, reason: 'annotation_pending' });
+    await expect(evaluatePostgresCoverage({
+      async query() { throw new Error('db'); },
+    }, STAGING_HUMAN_REVISION)).resolves.toEqual({ open: false, reason: 'unavailable' });
   });
 });

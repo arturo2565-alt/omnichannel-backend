@@ -6,7 +6,7 @@ import { STAGING_MIGRATION_FILES } from '../../config/staging-bootstrap';
 
 /**
  * Esquema relacional de calibración. El Centro sigue respondiendo desde GitHub.
- * La lectura postgres queda cerrada hasta que la cobertura humana sea equivalente.
+ * La lectura postgres solo se configura en staging. Servirla exige la cobertura certificada.
  * La escritura dual queda rechazada.
  */
 
@@ -101,8 +101,8 @@ export function resolveCalibrationStores(env: NodeJS.ProcessEnv): CalibrationSto
   if ((readRaw !== 'github' || writeRaw !== 'github') && !staging) {
     throw new Error('calibration relational: PostgreSQL solo se evalúa en staging.');
   }
-  if (readRaw === 'postgres') {
-    throw new Error('calibration relational: la lectura desde PostgreSQL espera cobertura completa.');
+  if (readRaw === 'postgres' && writeRaw !== 'github') {
+    throw new Error('calibration relational: la lectura PostgreSQL conserva la escritura en GitHub.');
   }
   if (writeRaw === 'postgres' && String(env.CALIBRATION_PG_WRITE ?? '').trim().toLowerCase() !== 'yes') {
     throw new Error('calibration relational: la escritura exige CALIBRATION_PG_WRITE=yes.');

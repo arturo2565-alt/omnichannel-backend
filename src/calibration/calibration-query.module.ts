@@ -38,7 +38,8 @@ import {
 import { liveCalibrationArchive } from './calibration-query-source';
 import { measureCalibrationRead, publicCalibrationSpan } from './calibration-read-meter';
 import type { CentroRequest } from './relational/calibration-api-equivalence';
-import { finishCalibrationRead, observeServedCalibrationShadow, skippedShadowReport } from './relational/calibration-shadow';
+import { resolveCalibrationStores } from './relational/calibration-relational';
+import { finishCalibrationRead, observeServedCalibrationShadow, openCertifiedPostgresArchive, skippedShadowReport } from './relational/calibration-shadow';
 
 export class CalibrationQueryService {
   constructor(private readonly archive?: CalibrationArchive) {}
@@ -168,6 +169,19 @@ export class CalibrationQueryController {
       const access = calibrationQueryAccess(process.env, user);
       if (access === 'hidden') throw new CalibrationQueryError('hidden');
       if (access === 'forbidden') throw new CalibrationQueryError('forbidden');
+      const stores = resolveCalibrationStores(process.env);
+      if (stores.read === 'postgres') {
+        const archive = await openCertifiedPostgresArchive(process.env);
+        const measured = await measureCalibrationRead(() => work(archive));
+        this.logger.log(JSON.stringify({
+          event: 'calibration_read',
+          endpoint,
+          store: 'postgres',
+          totalMs: Date.now() - started,
+          ...publicCalibrationSpan(measured.span),
+        }));
+        return measured.result;
+      }
       const measured = await measureCalibrationRead(() => work(this.archive.open(process.env)));
       const finished = await finishCalibrationRead(process.env, measured.result, () => (
         request
@@ -200,6 +214,11 @@ export class CalibrationQueryController {
         if (err.code === 'hidden' || err.code === 'missing') throw new NotFoundException();
         if (err.code === 'forbidden') throw new ForbiddenException();
         if (err.code === 'invalid') throw new BadRequestException('La consulta no es válida.');
+      }
+      const message = err instanceof Error ? err.message : '';
+      const coverage = message.match(/cobertura ([a-z_]+)/);
+      if (coverage) {
+        this.logger.log(JSON.stringify({ event: 'calibration_coverage', endpoint, reason: coverage[1] }));
       }
       throw new ServiceUnavailableException('La consulta no está disponible.');
     }

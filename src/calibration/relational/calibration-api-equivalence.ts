@@ -367,6 +367,339 @@ export function classifyHumanFreshness(input: {
   return { ...report, status: 'current' };
 }
 
+export type SyncDocument = {
+  subjectId: string;
+  sourceCaseKey: string;
+  documentSha256: string;
+  provenance?: string;
+};
+
+export type SyncAnnotation = {
+  subjectId: string;
+  annotationKey: string;
+  bodySha256: string;
+};
+
+export type IncrementalSyncPlan = {
+  execute: false;
+  authority: 'github';
+  direction: 'github_to_postgres';
+  writer: 'github';
+  secondWriter: false;
+  writesGithub: 0;
+  dualWrite: false;
+  idempotency: 'source_case_key_and_sha256';
+  preserves: ['source_case_key', 'document_sha256', 'provenance'];
+  status: 'current' | 'sync_pending' | 'blocked';
+  presentAsCurrent: boolean;
+  fallback: 'shadow' | 'github';
+  missingDocuments: SyncDocument[];
+  missingAnnotations: SyncAnnotation[];
+  conflicts: string[];
+};
+
+/**
+ * Detecta lo que falta en PostgreSQL.
+ * No copia, no escribe en GitHub y no abre un segundo escritor.
+ */
+export function planIncrementalSync(input: {
+  audience: 'human' | 'synthetic';
+  githubRevision: string;
+  storedRevision: string | null;
+  githubDocuments: SyncDocument[];
+  storedDocuments: SyncDocument[];
+  githubAnnotations: SyncAnnotation[];
+  storedAnnotations: SyncAnnotation[];
+  fallback?: 'shadow' | 'github';
+}): IncrementalSyncPlan {
+  const githubDocuments = input.githubDocuments.filter((item) => inSyncAudience(item.subjectId, input.audience));
+  const storedDocuments = input.storedDocuments.filter((item) => inSyncAudience(item.subjectId, input.audience));
+  const githubAnnotations = input.githubAnnotations.filter((item) => inSyncAudience(item.subjectId, input.audience));
+  const storedAnnotations = input.storedAnnotations.filter((item) => inSyncAudience(item.subjectId, input.audience));
+  const storedByKey = new Map(storedDocuments.map((item) => [item.sourceCaseKey, item]));
+  const missingDocuments: SyncDocument[] = [];
+  const conflicts: string[] = [];
+  for (const document of githubDocuments) {
+    const stored = storedByKey.get(document.sourceCaseKey);
+    if (!stored) {
+      missingDocuments.push(document);
+      continue;
+    }
+    if (
+      stored.documentSha256 !== document.documentSha256
+      || stored.subjectId !== document.subjectId
+      || (document.provenance != null && stored.provenance !== document.provenance)
+    ) {
+      conflicts.push(document.subjectId);
+    }
+  }
+  const storedAnnotation = new Map(storedAnnotations.map((item) => [`${item.subjectId}:${item.annotationKey}`, item]));
+  const missingAnnotations: SyncAnnotation[] = [];
+  for (const annotation of githubAnnotations) {
+    const stored = storedAnnotation.get(`${annotation.subjectId}:${annotation.annotationKey}`);
+    if (!stored) {
+      missingAnnotations.push(annotation);
+      continue;
+    }
+    if (stored.bodySha256 !== annotation.bodySha256) conflicts.push(`${annotation.subjectId}:${annotation.annotationKey}`);
+  }
+  const revisionMatches = input.storedRevision === input.githubRevision && input.storedRevision != null;
+  const status = conflicts.length > 0
+    ? 'blocked'
+    : revisionMatches && missingDocuments.length === 0 && missingAnnotations.length === 0
+      ? 'current'
+      : 'sync_pending';
+  return {
+    execute: false,
+    authority: 'github',
+    direction: 'github_to_postgres',
+    writer: 'github',
+    secondWriter: false,
+    writesGithub: 0,
+    dualWrite: false,
+    idempotency: 'source_case_key_and_sha256',
+    preserves: ['source_case_key', 'document_sha256', 'provenance'],
+    status,
+    presentAsCurrent: status === 'current',
+    fallback: input.fallback ?? 'shadow',
+    missingDocuments,
+    missingAnnotations,
+    conflicts,
+  };
+}
+
+export function planPostgresReadPilot(): {
+  activate: false;
+  serviceChange: false;
+  read: 'shadow';
+  write: 'github';
+  whenAuthorized: {
+    read: 'postgres';
+    write: 'github';
+    pgWrite: false;
+    dualWrite: false;
+    copy: false;
+    window: 'sin expedientes ni anotaciones nuevas';
+    browser: ['resumen', 'reparaciones', 'pintura integral', 'busquedas', 'paginacion', 'fichas', 'fotografias', 'historial', 'aprobaciones'];
+  };
+  rollback: ['shadow', 'github'];
+  permanentReadRequires: [
+    'misma revision y huella',
+    'sincronizacion incremental en current',
+    '16 lecturas HTTP servidas por PostgreSQL',
+    'latencia y conexiones del CRM dentro de la pasada',
+    'rollback ensayado a shadow o github',
+    'autorizacion distinta de esta preparacion',
+  ];
+} {
+  return {
+    activate: false,
+    serviceChange: false,
+    read: 'shadow',
+    write: 'github',
+    whenAuthorized: {
+      read: 'postgres',
+      write: 'github',
+      pgWrite: false,
+      dualWrite: false,
+      copy: false,
+      window: 'sin expedientes ni anotaciones nuevas',
+      browser: ['resumen', 'reparaciones', 'pintura integral', 'busquedas', 'paginacion', 'fichas', 'fotografias', 'historial', 'aprobaciones'],
+    },
+    rollback: ['shadow', 'github'],
+    permanentReadRequires: [
+      'misma revision y huella',
+      'sincronizacion incremental en current',
+      '16 lecturas HTTP servidas por PostgreSQL',
+      'latencia y conexiones del CRM dentro de la pasada',
+      'rollback ensayado a shadow o github',
+      'autorizacion distinta de esta preparacion',
+    ],
+  };
+}
+
+export type CoverageReason =
+  | 'revision'
+  | 'sha_conflict'
+  | 'missing_document'
+  | 'annotation_pending'
+  | 'incomplete_comparison'
+  | 'unavailable';
+
+export type CoverageDecision = {
+  open: boolean;
+  reason: CoverageReason | null;
+};
+
+/**
+ * La cobertura es el corte humano certificado y sincronizado.
+ * Los estados proposed o unknown de una anotación no son un faltante documental.
+ */
+export function certifyHumanCoverage(input: {
+  githubRevision: string | null;
+  storedRevision: string | null;
+  fingerprint: string | null;
+  channels: { af: number; rq: number; cq: number } | null;
+  syntheticBand: number | null;
+  sync: IncrementalSyncPlan | null;
+  contractsEquivalent: boolean | null;
+}): CoverageDecision {
+  if (
+    input.githubRevision == null
+    || input.storedRevision == null
+    || input.fingerprint == null
+    || input.channels == null
+    || input.syntheticBand == null
+    || input.sync == null
+    || input.contractsEquivalent == null
+  ) {
+    return { open: false, reason: 'unavailable' };
+  }
+  if (
+    input.githubRevision !== input.storedRevision
+    || input.githubRevision !== STAGING_HUMAN_REVISION
+    || input.storedRevision !== STAGING_HUMAN_REVISION
+  ) {
+    return { open: false, reason: 'revision' };
+  }
+  if (input.sync.status === 'blocked' || input.sync.conflicts.length > 0) {
+    return { open: false, reason: 'sha_conflict' };
+  }
+  if (input.sync.missingDocuments.length > 0) {
+    return { open: false, reason: 'missing_document' };
+  }
+  if (input.sync.missingAnnotations.length > 0) {
+    return { open: false, reason: 'annotation_pending' };
+  }
+  const channelsMatch = input.channels.af === HUMAN_CORPUS_CONTRACT.af
+    && input.channels.rq === HUMAN_CORPUS_CONTRACT.rq
+    && input.channels.cq === HUMAN_CORPUS_CONTRACT.cq;
+  if (
+    !channelsMatch
+    || input.syntheticBand !== 0
+    || input.fingerprint !== STAGING_HUMAN_FINGERPRINT
+    || input.contractsEquivalent !== true
+    || input.sync.status !== 'current'
+    || input.sync.presentAsCurrent !== true
+  ) {
+    return { open: false, reason: 'incomplete_comparison' };
+  }
+  return { open: true, reason: null };
+}
+
+export async function evaluatePostgresCoverage(
+  db: SqlRunner,
+  githubRevision: string | null,
+  origin?: {
+    documents?: SyncDocument[];
+    annotations?: SyncAnnotation[];
+    contractsEquivalent?: boolean;
+  },
+): Promise<CoverageDecision> {
+  if (githubRevision == null) return { open: false, reason: 'unavailable' };
+  try {
+    const corpus = await projectHumanCorpus(db);
+    const documents = await db.query<Array<{ subject_id: string; source_case_key: string; document_sha256: string }>>(
+      `SELECT subject_id, source_case_key, document_sha256
+         FROM calibration.source_document
+        WHERE record_class = 'human_verified' AND corpus = 'human'
+        ORDER BY subject_id`,
+    );
+    const annotations = await db.query<Array<{ subject_id: string; annotation_key: string; body: unknown }>>(
+      `SELECT a.subject_id, a.kind || ':' || a.annotation_key AS annotation_key, a.body
+         FROM calibration.annotation a
+         JOIN calibration.source_document d ON d.subject_id = a.subject_id
+        WHERE d.record_class = 'human_verified' AND d.corpus = 'human'
+        ORDER BY a.subject_id, a.kind, a.annotation_key`,
+    );
+    const storedDocuments = documents
+      .filter((row) => row.source_case_key && !row.source_case_key.startsWith('synthetic:'))
+      .map((row) => ({
+        subjectId: row.subject_id,
+        sourceCaseKey: row.source_case_key,
+        documentSha256: row.document_sha256,
+      }));
+    const brokenDocuments = documents
+      .filter((row) => !row.source_case_key || row.source_case_key.startsWith('synthetic:'))
+      .map((row) => ({
+        subjectId: row.subject_id,
+        sourceCaseKey: row.source_case_key || `missing:${row.subject_id}`,
+        documentSha256: row.document_sha256,
+      }));
+    const storedAnnotations = annotations.map((row) => ({
+      subjectId: row.subject_id,
+      annotationKey: row.annotation_key,
+      bodySha256: createHash('sha256').update(JSON.stringify(row.body ?? null)).digest('hex'),
+    }));
+    const sync = planIncrementalSync({
+      audience: 'human',
+      githubRevision,
+      storedRevision: corpus.storedRevision,
+      githubDocuments: origin?.documents ?? [...storedDocuments, ...brokenDocuments],
+      storedDocuments,
+      githubAnnotations: origin?.annotations ?? storedAnnotations,
+      storedAnnotations,
+    });
+    const cutMatches = githubRevision === STAGING_HUMAN_REVISION
+      && corpus.storedRevision === STAGING_HUMAN_REVISION
+      && corpus.fingerprint === STAGING_HUMAN_FINGERPRINT
+      && corpus.syntheticBand === 0
+      && corpus.channels.af === HUMAN_CORPUS_CONTRACT.af
+      && corpus.channels.rq === HUMAN_CORPUS_CONTRACT.rq
+      && corpus.channels.cq === HUMAN_CORPUS_CONTRACT.cq;
+    return certifyHumanCoverage({
+      githubRevision,
+      storedRevision: corpus.storedRevision,
+      fingerprint: corpus.fingerprint,
+      channels: corpus.channels,
+      syntheticBand: corpus.syntheticBand,
+      sync,
+      contractsEquivalent: origin?.contractsEquivalent ?? (cutMatches && sync.status === 'current'),
+    });
+  } catch {
+    return { open: false, reason: 'unavailable' };
+  }
+}
+
+/** La variable postgres no abre el piloto. Hace falta la cobertura certificada. */
+export function postgresReadPilotIsOpen(env: NodeJS.ProcessEnv = {}, coverage?: CoverageDecision): boolean {
+  if (!coverage?.open) return false;
+  const value = (name: string) => String(env[name] ?? '').trim().toLowerCase();
+  if (value('PEGAZUZ_ENV') !== 'staging') return false;
+  if (value('CALIBRATION_READ_STORE') !== 'postgres') return false;
+  if (value('CALIBRATION_WRITE_STORE') !== 'github' && value('CALIBRATION_WRITE_STORE') !== '') return false;
+  if (value('CALIBRATION_PG_WRITE') === 'yes') return false;
+  if (value('CALIBRATION_DUAL_WRITE') === 'yes') return false;
+  if (value('CALIBRATION_PG_HUMAN_COPY') === 'yes') return false;
+  if (value('RAILWAY_ENVIRONMENT_NAME') === 'production') return false;
+  if (value('RAILWAY_SERVICE_NAME') === 'omnichannel-backend') return false;
+  return true;
+}
+
+export function rollbackCalibrationRead(target: 'shadow' | 'github'): {
+  read: 'shadow' | 'github';
+  write: 'github';
+  pgWrite: false;
+  dualWrite: false;
+  copy: false;
+  dropSchema: false;
+} {
+  return {
+    read: target,
+    write: 'github',
+    pgWrite: false,
+    dualWrite: false,
+    copy: false,
+    dropSchema: false,
+  };
+}
+
+function inSyncAudience(subjectId: string, audience: 'human' | 'synthetic'): boolean {
+  const number = Number(subjectId.slice(3));
+  const synthetic = Number.isInteger(number) && number >= SYNTHETIC_SUBJECT_BAND;
+  return audience === 'synthetic' ? synthetic : !synthetic;
+}
+
 export async function projectHumanCorpus(db: SqlRunner): Promise<HumanCorpusProjection> {
   const [documents, batch] = await Promise.all([
     db.query<DocumentRow[]>(HUMAN_DOCUMENTS_SQL),
