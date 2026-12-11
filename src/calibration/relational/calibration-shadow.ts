@@ -5,6 +5,7 @@ import {
   resolveCalibrationStores,
   type SqlRunner,
 } from './calibration-relational';
+import { projectHumanCorpus } from './calibration-api-equivalence';
 
 /**
  * La sombra compara colecciones y deja la respuesta en GitHub.
@@ -198,7 +199,7 @@ export async function observeLiveCalibrationShadow(
     };
     const [github, postgres] = await Promise.all([
       projectGithubMembership(archive),
-      projectRelationalCorpus(runner),
+      projectHumanCorpus(runner),
     ]);
     return compareCalibrationMembership(github, postgres);
   } catch (err) {
