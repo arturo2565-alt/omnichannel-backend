@@ -31,6 +31,10 @@ export type HumanCopyPreflight = {
   postgresHuman: number;
   incomplete: string[];
   gapCounts: Record<string, number>;
+  pending: Array<{ subjectId: string; dimension: AnnotationKind; key: string; reason: 'proposed' | 'unauthorized' | 'unknown' }>;
+  omittedAnnotations: number;
+  duplicateAmounts: number;
+  preserved: { zones: number; parts: number; approvals: number };
   conflicts: string[];
   excludedSynthetic: string[];
   operations: { transactions: number; reads: number };
@@ -50,6 +54,7 @@ export type HumanCopyReceipt = {
   alreadyPresent: string[];
   conflicts: string[];
   incomplete: string[];
+  pending: Array<{ subjectId: string; dimension: AnnotationKind; key: string; reason: 'proposed' | 'unauthorized' | 'unknown' }>;
   excludedSynthetic: string[];
   githubWrites: 0;
   readStore: 'github';
@@ -74,6 +79,11 @@ type PreparedDocument = {
   photos: Array<{ photoId: string; sha256: string; storageStatus: 'verified' | 'pending'; assetPublicId: string | null }>;
   annotations: Array<{ kind: AnnotationKind; key: string; body: Record<string, unknown>; state: 'proposed' | 'recorded' | 'conflict' | 'pending'; recordedAt: string }>;
   approvals: Array<{ kind: AnnotationKind; decision: 'validated' | 'retained' | 'conflict'; actorKey: string | null; recordedAt: string }>;
+  pending: Array<{ dimension: AnnotationKind; key: string; reason: 'proposed' | 'unauthorized' | 'unknown' }>;
+  preservedZones: number;
+  preservedParts: number;
+  omittedAnnotations: number;
+  duplicateAmounts: number;
   gaps: string[];
 };
 
@@ -155,6 +165,12 @@ export async function preflightHumanCopy(source: HumanCopySource, db: SqlRunner)
   let expectedPhotographs = 0;
   const incomplete: string[] = [];
   const gapCounts: Record<string, number> = {};
+  const pending: HumanCopyPreflight['pending'] = [];
+  let omittedAnnotations = 0;
+  let duplicateAmounts = 0;
+  let zones = 0;
+  let parts = 0;
+  let approvalCount = 0;
   const conflicts: string[] = [];
   const excludedSynthetic: string[] = [];
   for (const subjectId of ids) {
@@ -172,6 +188,12 @@ export async function preflightHumanCopy(source: HumanCopySource, db: SqlRunner)
     annotations += prepared.annotations.length;
     photographs += prepared.photos.length;
     expectedPhotographs += Array.isArray(prepared.original.photo_refs) ? prepared.original.photo_refs.length : 0;
+    omittedAnnotations += prepared.omittedAnnotations;
+    duplicateAmounts += prepared.duplicateAmounts;
+    zones += prepared.preservedZones;
+    parts += prepared.preservedParts;
+    approvalCount += prepared.approvals.length;
+    for (const item of prepared.pending) pending.push({ subjectId, ...item });
     if (prepared.gaps.length > 0) {
       incomplete.push(subjectId);
       for (const gap of new Set(prepared.gaps)) gapCounts[gap] = (gapCounts[gap] ?? 0) + 1;
@@ -190,6 +212,10 @@ export async function preflightHumanCopy(source: HumanCopySource, db: SqlRunner)
     postgresHuman: Number(humans[0]?.n ?? 0),
     incomplete,
     gapCounts,
+    pending,
+    omittedAnnotations,
+    duplicateAmounts,
+    preserved: { zones, parts, approvals: approvalCount },
     conflicts,
     excludedSynthetic,
     operations: { transactions: ids.length - excludedSynthetic.length, reads: reads + 1 },
@@ -214,6 +240,7 @@ async function performHumanCopy(source: HumanCopySource, db: SqlRunner): Promise
   const alreadyPresent: string[] = [];
   const conflicts: string[] = [];
   const incomplete: string[] = [];
+  const pending: HumanCopyReceipt['pending'] = [];
   const excludedSynthetic = before.filter((id) => syntheticSubject(id));
   for (const subjectId of eligible) {
     const prepared = await prepareDocument(source, subjectId);
@@ -221,6 +248,7 @@ async function performHumanCopy(source: HumanCopySource, db: SqlRunner): Promise
       incomplete.push(subjectId);
       continue;
     }
+    for (const item of prepared.pending) pending.push({ subjectId, ...item });
     if (prepared.gaps.length > 0) incomplete.push(subjectId);
     const outcome = await importHumanDocument(db, prepared);
     if (outcome === 'created') created.push(subjectId);
@@ -254,6 +282,7 @@ async function performHumanCopy(source: HumanCopySource, db: SqlRunner): Promise
     alreadyPresent,
     conflicts,
     incomplete,
+    pending,
     excludedSynthetic,
     githubWrites: 0,
     readStore: 'github',
@@ -331,7 +360,7 @@ async function prepareDocument(source: HumanCopySource, subjectId: string): Prom
   const vehicle = objectOf(original.vehicle) ?? {};
   const lines = readLines(original, gaps);
   const photos = await readPhotos(source, subjectId, original, gaps);
-  const { annotations, approvals } = await readAnnotations(source, subjectId, recordedAt, gaps);
+  const noted = await readAnnotations(source, subjectId, recordedAt, gaps);
   const declared = declaredTotal(original);
   const summed = lines.reduce((sum, line) => sum + line.priceMxn, 0);
   if (declared != null && declared !== summed) gaps.push('total');
@@ -356,8 +385,13 @@ async function prepareDocument(source: HumanCopySource, subjectId: string): Prom
     recordedAt,
     lines,
     photos,
-    annotations,
-    approvals,
+    annotations: noted.annotations,
+    approvals: noted.approvals,
+    pending: noted.pending,
+    preservedZones: noted.zones,
+    preservedParts: noted.parts,
+    omittedAnnotations: noted.omitted,
+    duplicateAmounts: Math.max(0, lines.length - sourceLineCount(original)),
     gaps,
   };
 }
@@ -441,61 +475,190 @@ async function readAnnotations(
   subjectId: string,
   recordedAt: string,
   gaps: string[],
-): Promise<{ annotations: PreparedDocument['annotations']; approvals: PreparedDocument['approvals'] }> {
+): Promise<{
+  annotations: PreparedDocument['annotations'];
+  approvals: PreparedDocument['approvals'];
+  pending: PreparedDocument['pending'];
+  zones: number;
+  parts: number;
+  omitted: number;
+}> {
   const annotations: PreparedDocument['annotations'] = [];
   const approvals: PreparedDocument['approvals'] = [];
+  const pending: PreparedDocument['pending'] = [];
+  let zones = 0;
+  let parts = 0;
+  let omitted = 0;
   for (const entry of annotationPaths(subjectId)) {
     const text = await source.read(entry.path);
     if (text == null) continue;
     const parsed = jsonOf(text);
-    const items = Array.isArray(parsed?.items) ? parsed.items : null;
+    if (!parsed) {
+      gaps.push('annotations');
+      omitted += 1;
+      continue;
+    }
+    if (entry.kind === 'intervention' && (Array.isArray(parsed.zones) || Array.isArray(parsed.parts))) {
+      const stored = readInterventionContract(parsed, recordedAt, annotations, approvals, pending, gaps);
+      zones += stored.zones;
+      parts += stored.parts;
+      omitted += stored.omitted;
+      continue;
+    }
+    const items = Array.isArray(parsed.items) ? parsed.items : null;
     if (!items) {
       gaps.push('annotations');
+      omitted += 1;
       continue;
     }
     for (const value of items) {
       const item = objectOf(value);
-      if (!item) {
+      const key = typeof item?.annotation_id === 'string' ? item.annotation_id : '';
+      if (!item || !key || key.length > 80) {
         gaps.push('annotations');
+        omitted += 1;
         continue;
       }
-      const key = typeof item.annotation_id === 'string' ? item.annotation_id : '';
-      if (!key || key.length > 80) {
-        gaps.push('annotations');
+      if (entry.kind === 'paint_scope') {
+        const reading = paintScopeReading(item);
+        annotations.push({ kind: entry.kind, key, body: item, state: reading.state, recordedAt });
+        if (reading.decision) approvals.push({ kind: entry.kind, decision: reading.decision, actorKey: actorOf(item), recordedAt });
+        if (reading.pending) pending.push({ dimension: entry.kind, key, reason: reading.pending });
         continue;
       }
-      const state = item.status === 'validated'
-        ? 'recorded'
-        : item.status === 'proposed'
-          ? 'proposed'
-          : item.status === 'conflict'
-            ? 'conflict'
-            : 'pending';
-      annotations.push({ kind: entry.kind, key, body: item, state, recordedAt });
-      if (typeof item.viability === 'string' && item.viability) {
-        annotations.push({
-          kind: 'viability',
-          key,
-          body: { viability: item.viability },
-          state: 'recorded',
-          recordedAt,
-        });
-      }
-      const decision = item.status === 'validated'
-        ? 'validated'
-        : item.status === 'retained'
-          ? 'retained'
-          : item.status === 'conflict'
-            ? 'conflict'
-            : null;
-      if (decision) {
-        const actor = typeof item.actor_key === 'string' && !item.actor_key.includes('@') ? item.actor_key : null;
-        approvals.push({ kind: entry.kind, decision, actorKey: actor, recordedAt });
-      }
+      const reading = statusReading(item);
+      annotations.push({ kind: entry.kind, key, body: item, state: reading.state, recordedAt });
+      if (reading.decision) approvals.push({ kind: entry.kind, decision: reading.decision, actorKey: actorOf(item), recordedAt });
+      if (reading.pending) pending.push({ dimension: entry.kind, key, reason: reading.pending });
+      rememberViability(item, key, reading.state, recordedAt, annotations, pending);
     }
   }
-  if (approvals.length === 0) gaps.push('approvals');
-  return { annotations, approvals };
+  return { annotations, approvals, pending, zones, parts, omitted };
+}
+
+function readInterventionContract(
+  parsed: Record<string, unknown>,
+  recordedAt: string,
+  annotations: PreparedDocument['annotations'],
+  approvals: PreparedDocument['approvals'],
+  pending: PreparedDocument['pending'],
+  gaps: string[],
+): { zones: number; parts: number; omitted: number } {
+  const zones = Array.isArray(parsed.zones) ? parsed.zones : null;
+  const parts = Array.isArray(parsed.parts) ? parsed.parts : null;
+  if (!zones || !parts) {
+    gaps.push('annotations');
+    return { zones: 0, parts: 0, omitted: 1 };
+  }
+  let omitted = 0;
+  let zoneCount = 0;
+  let partCount = 0;
+  for (const value of zones) {
+    const item = objectOf(value);
+    const key = typeof item?.annotation_id === 'string' ? item.annotation_id : '';
+    if (!item || !key || key.length > 80) {
+      gaps.push('annotations');
+      omitted += 1;
+      continue;
+    }
+    const reading = zoneReading(item);
+    annotations.push({ kind: 'viability', key, body: item, state: reading.state, recordedAt });
+    if (reading.decision) approvals.push({ kind: 'viability', decision: reading.decision, actorKey: actorOf(item), recordedAt });
+    if (reading.pending) pending.push({ dimension: 'viability', key, reason: reading.pending });
+    zoneCount += 1;
+  }
+  for (const value of parts) {
+    const item = objectOf(value);
+    const key = typeof item?.annotation_id === 'string' ? item.annotation_id : '';
+    if (!item || !key || key.length > 80) {
+      gaps.push('annotations');
+      omitted += 1;
+      continue;
+    }
+    const reading = partReading(item);
+    annotations.push({ kind: 'intervention', key, body: item, state: reading.state, recordedAt });
+    if (reading.decision) approvals.push({ kind: 'intervention', decision: reading.decision, actorKey: actorOf(item), recordedAt });
+    if (reading.pending) pending.push({ dimension: 'intervention', key, reason: reading.pending });
+    partCount += 1;
+  }
+  return { zones: zoneCount, parts: partCount, omitted };
+}
+
+function zoneReading(item: Record<string, unknown>): ContractReading {
+  if (item.viability === 'unknown') return { state: 'pending', decision: null, pending: 'unknown' };
+  if (item.authorization === 'authorized_intake' && item.provenance === 'human_declaration') {
+    return { state: 'recorded', decision: 'validated', pending: null };
+  }
+  return { state: 'pending', decision: null, pending: 'unauthorized' };
+}
+
+function partReading(item: Record<string, unknown>): ContractReading {
+  if (item.authorization === 'authorized_intake' && item.provenance === 'human_declaration') {
+    return { state: 'recorded', decision: 'validated', pending: null };
+  }
+  return { state: 'pending', decision: null, pending: 'unauthorized' };
+}
+
+function paintScopeReading(item: Record<string, unknown>): ContractReading {
+  if (item.provenance === 'unknown' || item.status === 'unknown') {
+    return { state: 'pending', decision: null, pending: 'unknown' };
+  }
+  if (item.authorization === 'authenticated_owner') {
+    return { state: 'recorded', decision: 'validated', pending: null };
+  }
+  return { state: 'pending', decision: null, pending: 'unauthorized' };
+}
+
+function statusReading(item: Record<string, unknown>): ContractReading {
+  if (item.status === 'unknown' || item.provenance === 'unknown') {
+    return { state: 'pending', decision: null, pending: 'unknown' };
+  }
+  if (item.provenance === 'visual_inference') {
+    return { state: 'proposed', decision: null, pending: 'proposed' };
+  }
+  if (item.status === 'validated') return { state: 'recorded', decision: 'validated', pending: null };
+  if (item.status === 'retained') return { state: 'pending', decision: 'retained', pending: null };
+  if (item.status === 'conflict') return { state: 'conflict', decision: 'conflict', pending: null };
+  if (item.status === 'proposed') return { state: 'proposed', decision: null, pending: 'proposed' };
+  return { state: 'pending', decision: null, pending: 'unauthorized' };
+}
+
+function rememberViability(
+  item: Record<string, unknown>,
+  key: string,
+  parentState: PreparedDocument['annotations'][number]['state'],
+  recordedAt: string,
+  annotations: PreparedDocument['annotations'],
+  pending: PreparedDocument['pending'],
+): void {
+  if (typeof item.viability !== 'string' || item.viability.length === 0) return;
+  if (item.viability === 'unknown') {
+    annotations.push({ kind: 'viability', key, body: { viability: 'unknown' }, state: 'pending', recordedAt });
+    pending.push({ dimension: 'viability', key, reason: 'unknown' });
+    return;
+  }
+  const state = parentState === 'recorded' || parentState === 'proposed' || parentState === 'conflict' ? parentState : 'pending';
+  annotations.push({ kind: 'viability', key, body: { viability: item.viability }, state, recordedAt });
+  if (state === 'proposed') pending.push({ dimension: 'viability', key, reason: 'proposed' });
+}
+
+type ContractReading = {
+  state: PreparedDocument['annotations'][number]['state'];
+  decision: PreparedDocument['approvals'][number]['decision'] | null;
+  pending: PreparedDocument['pending'][number]['reason'] | null;
+};
+
+function actorOf(item: Record<string, unknown>): string | null {
+  return typeof item.actor_key === 'string' && item.actor_key.length > 0 && !item.actor_key.includes('@')
+    ? item.actor_key
+    : null;
+}
+
+function sourceLineCount(original: Record<string, unknown>): number {
+  if (Array.isArray(original.line_items)) return original.line_items.length;
+  if (Array.isArray(original.lines)) return original.lines.length;
+  const amount = objectOf(objectOf(original.prices)?.quoted)?.amount_mxn;
+  return Number.isInteger(amount) ? 1 : 0;
 }
 
 function annotationPaths(subjectId: string): Array<{ kind: AnnotationKind; path: string }> {

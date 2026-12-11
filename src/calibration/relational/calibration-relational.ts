@@ -608,6 +608,38 @@ export async function readRelationalDetail(
   };
 }
 
+export async function findApprovedAnnotations(
+  db: SqlRunner,
+  input: { subjectId: string; kind: AnnotationKind },
+): Promise<Array<{ key: string; classification: string }>> {
+  const rows = await db.query<Array<{ annotation_key: string; body: Record<string, unknown> | string }>>(
+    `SELECT annotation_key, body
+       FROM calibration.annotation
+      WHERE subject_id = $1
+        AND kind = $2
+        AND state = 'recorded'
+      ORDER BY annotation_key`,
+    [input.subjectId, input.kind],
+  );
+  const approved: Array<{ key: string; classification: string }> = [];
+  for (const row of rows) {
+    const body = typeof row.body === 'string' ? JSON.parse(row.body) as Record<string, unknown> : row.body;
+    const classification = approvedClassification(body);
+    if (classification) approved.push({ key: row.annotation_key, classification });
+  }
+  return approved;
+}
+
+function approvedClassification(body: Record<string, unknown> | null): string | null {
+  if (!body || typeof body !== 'object') return null;
+  if (body.status === 'unknown' || body.viability === 'unknown' || body.provenance === 'unknown') return null;
+  if (typeof body.viability === 'string') return body.viability;
+  if (body.authorization === 'authenticated_owner') return 'authenticated_owner';
+  if (body.authorization === 'authorized_intake') return 'authorized_intake';
+  if (body.status === 'validated' || body.status === 'retained') return String(body.status);
+  return null;
+}
+
 export async function findComparableLines(
   db: SqlRunner,
   input: { model: string; part: string; treatment: string },

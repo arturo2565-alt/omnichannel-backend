@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -30,6 +30,7 @@ import {
   calibrationSchemaIsOutsideCrmMigrations,
   documentSha256,
   dropCalibrationSchema,
+  findApprovedAnnotations,
   findComparableLines,
   importCalibrationSnapshot,
   operationalCalibrationRollback,
@@ -636,6 +637,10 @@ describe('prototipo PostgreSQL con expedientes sintéticos', () => {
     expect(plan.expectedPhotographs).toBe(1);
     expect(plan.operations.transactions).toBe(2);
     expect(plan.revision).toBe(revision);
+    expect(plan.omittedAnnotations).toBe(0);
+    expect(plan.duplicateAmounts).toBe(0);
+    expect(plan.pending).toEqual([]);
+    expect(plan.preserved).toEqual({ zones: 0, parts: 0, approvals: 2 });
     expect(() => executeHumanCopy(openEnv, source, db)).toThrow(/solo lectura/);
     await transaction(async (sql) => {
       const first = await executeHumanCopy(openEnv, readable, sql);
@@ -675,6 +680,289 @@ describe('prototipo PostgreSQL con expedientes sintéticos', () => {
     const script = readFileSync(join(process.cwd(), 'scripts/calibration-human-preflight.mjs'), 'utf8');
     expect(script).not.toContain('executeHumanCopy(');
     expect(script).toContain("argv[2] !== 'plan'");
+  });
+
+  it('representa intervention-v1 y la autorización de cada contrato sin copiar el precio de la refacción', async () => {
+    const actor = 'cd'.repeat(32);
+    const photoSha = 'ab'.repeat(32);
+    const revision = 'b'.repeat(40);
+    const recordedAt = '2026-04-01T00:00:00.000Z';
+    const files = new Map<string, string>();
+    const put = (path: string, body: unknown) => files.set(path, JSON.stringify(body));
+    const quote = (subjectId: string, lines: Array<{ lineId: string; part: string; treatment: string; price: number }>) => {
+      const raw = JSON.stringify({
+        case_id: subjectId,
+        status: 'human_verified',
+        source: { source_case_key: `fuente-${subjectId}` },
+        vehicle: { make: 'Volkswagen', model: 'Jetta', year: 2014 },
+        line_items: lines.map((line) => ({
+          line_id: line.lineId,
+          part: line.part,
+          treatment: line.treatment,
+          price_mxn: line.price,
+          validation: 'human_confirmed',
+        })),
+        quoted_total_mxn: lines.reduce((sum, line) => sum + line.price, 0),
+        photo_refs: subjectId === 'AF-000001' || subjectId === 'AF-000019' || subjectId === 'AF-000098' ? [] : ['IMG-000001'],
+        photo_archive_status: 'not_provided',
+        updated_at: recordedAt,
+      });
+      files.set(`data/cases/${subjectId}.json`, raw);
+      return raw;
+    };
+    const intervention = (subjectId: string, zone: string, lineId: string, amount: number) => put(
+      `data/annotations/intervention/visual/${subjectId}/index.json`,
+      {
+        schema_version: '1.0.0',
+        contract_version: 'intervention-v1',
+        viability_scale: 'viability-v1',
+        subject_id: subjectId,
+        zones: [{
+          annotation_id: 'IV-000001',
+          zone,
+          viability: 'non_repairable',
+          original_severity: 'fuerte',
+          authorized_treatment: 'replace',
+          provenance: 'human_declaration',
+          authorization: 'authorized_intake',
+          actor_key: actor,
+          current: true,
+          supersedes: null,
+        }],
+        parts: [{
+          annotation_id: 'IR-000001',
+          line_id: lineId,
+          zone,
+          kind: 'oem',
+          condition: 'new_undamaged',
+          price_basis: 'customer_estimate',
+          commercial_markup_included: true,
+          amount_mxn: amount,
+          provenance: 'human_declaration',
+          authorization: 'authorized_intake',
+          actor_key: actor,
+          current: true,
+          supersedes: null,
+        }],
+      },
+    );
+    const raw032 = quote('AF-000032', [
+      { lineId: 'L01', part: 'puerta trasera derecha', treatment: 'replace', price: 4500 },
+      { lineId: 'L02', part: 'puerta trasera derecha', treatment: 'mount_and_paint', price: 4000 },
+      { lineId: 'L03', part: 'puerta delantera derecha', treatment: 'repair_paint', price: 4500 },
+      { lineId: 'L04', part: 'salpicadera trasera derecha', treatment: 'repair_paint', price: 6500 },
+    ]);
+    quote('AF-000036', [
+      { lineId: 'L01', part: 'fascia delantera', treatment: 'replace', price: 2400 },
+      { lineId: 'L02', part: 'fascia delantera', treatment: 'mount_and_paint', price: 3300 },
+    ]);
+    quote('AF-000050', [
+      { lineId: 'L01', part: 'fascia trasera', treatment: 'replace', price: 7500 },
+      { lineId: 'L02', part: 'fascia trasera', treatment: 'mount', price: 2000 },
+      { lineId: 'L03', part: 'tapa cajuela', treatment: 'repair_paint', price: 10500 },
+    ]);
+    quote('AF-000001', [
+      { lineId: 'L1', part: 'salpicadera', treatment: 'repair_paint', price: 3900 },
+      { lineId: 'L2', part: 'fascia', treatment: 'repair_paint', price: 1900 },
+    ]);
+    quote('AF-000019', [
+      { lineId: 'L01', part: 'fascia delantera', treatment: 'repair_paint', price: 3800 },
+      { lineId: 'L02', part: 'salpicadera izquierda', treatment: 'repair_paint', price: 3400 },
+    ]);
+    quote('AF-000098', [
+      { lineId: 'L1', part: 'cofre', treatment: 'repair_paint', price: 1000 },
+    ]);
+    for (const subjectId of ['AF-000032', 'AF-000036', 'AF-000050']) {
+      put(`data/photos/${subjectId}/IMG-000001.json`, {
+        content_sha256: photoSha,
+        storage_status: 'verified',
+        asset_public_id: `private/${subjectId}/IMG-000001`,
+      });
+    }
+    intervention('AF-000032', 'puerta trasera derecha', 'L01', 4500);
+    intervention('AF-000036', 'fascia delantera', 'L01', 2400);
+    intervention('AF-000050', 'fascia trasera', 'L01', 7500);
+    put('data/annotations/intervention/visual/AF-000098/index.json', { contract_version: 'intervention-v1' });
+    put(`data/annotations/severity/visual/AF-000019/index.json`, {
+      items: [
+        { annotation_id: 'SV-000001', status: 'proposed', provenance: 'visual_inference', authorization: null, current: true },
+        { annotation_id: 'SV-000002', status: 'proposed', provenance: 'visual_inference', authorization: null, current: false },
+      ],
+    });
+    put('data/annotations/color/visual/AF-000019/index.json', {
+      items: [{ annotation_id: 'CL-000001', status: 'proposed', provenance: 'human_declaration', authorization: null, current: true }],
+    });
+    const paint = (id: string, provenance: string, authorization: string | null, current = true) => ({
+      annotation_id: id,
+      contract_version: 'paint-scope-v1',
+      mode: 'same_color',
+      coverage: 'exterior',
+      bodywork: 'included',
+      provenance,
+      authorization,
+      actor_key: authorization ? actor : null,
+      current,
+      supersedes: null,
+    });
+    put('data/annotations/paint-scope/commercial/CQ-000001/index.json', {
+      contract_version: 'paint-scope-v1',
+      subject_id: 'CQ-000001',
+      items: [paint('PS-000001', 'authenticated_owner', 'authenticated_owner', false), paint('PS-000002', 'authenticated_owner', 'authenticated_owner', true)],
+    });
+    put('data/annotations/color/commercial/CQ-000007/index.json', {
+      items: [{ annotation_id: 'CL-000001', status: 'unknown', provenance: 'unknown', authorization: null, current: true }],
+    });
+    put('data/annotations/paint-scope/commercial/CQ-000007/index.json', {
+      contract_version: 'paint-scope-v1',
+      subject_id: 'CQ-000007',
+      items: [paint('PS-000002', 'authenticated_owner', 'authenticated_owner')],
+    });
+    put('data/annotations/paint-scope/commercial/CQ-000009/index.json', {
+      contract_version: 'paint-scope-v1',
+      subject_id: 'CQ-000009',
+      items: [paint('PS-000001', 'human_declaration', null)],
+    });
+    const commercial = (subjectId: string, service: string, amount: number) => put(`data/commercial/quotes/${subjectId}.json`, {
+      quote_id: subjectId,
+      status: 'human_verified',
+      source: { source_case_key: `fuente-${subjectId}` },
+      service,
+      vehicle: { make: 'Volkswagen', model: 'Jetta', year: 2014 },
+      prices: { quoted: { amount_mxn: amount, validation: 'human_confirmed' } },
+      photo_archive_status: 'not_provided',
+      updated_at: recordedAt,
+    });
+    commercial('CQ-000001', 'exterior_bath', 36000);
+    commercial('CQ-000007', 'bath_with_bodywork', 29000);
+    commercial('CQ-000009', 'color_change', 35000);
+    put('data/index.json', {
+      cases: Object.fromEntries(['AF-000001', 'AF-000019', 'AF-000032', 'AF-000036', 'AF-000050', 'AF-000098'].map((id) => [id, `data/cases/${id}.json`])),
+    });
+    put('data/repairs/index.json', { opportunities: {} });
+    put('data/commercial/index.json', { opportunities: { pintura: { quote_ids: ['CQ-000001', 'CQ-000007', 'CQ-000009'] } } });
+    const source = {
+      async read(path: string) {
+        return files.get(path) ?? null;
+      },
+      async revision() {
+        return revision;
+      },
+    };
+    const openEnv = {
+      PEGAZUZ_ENV: 'staging',
+      CALIBRATION_PG_HUMAN_COPY: 'yes',
+      CALIBRATION_HUMAN_COPY_CONFIRMED: 'github-readonly',
+      CALIBRATION_READ_STORE: 'github',
+      CALIBRATION_WRITE_STORE: 'github',
+      DB_SYNCHRONIZE: 'false',
+      RAILWAY_ENVIRONMENT_NAME: 'staging',
+      RAILWAY_SERVICE_NAME: 'pegazuz-backend-staging',
+    };
+    const plan = await preflightHumanCopy(source, db);
+    expect(plan.execute).toBe(false);
+    expect(plan.cases).toEqual({ af: 6, rq: 0, cq: 3 });
+    expect(plan.incomplete).toEqual(['AF-000098']);
+    expect(plan.omittedAnnotations).toBe(1);
+    expect(plan.duplicateAmounts).toBe(0);
+    expect(plan.preserved).toEqual({ zones: 3, parts: 3, approvals: 9 });
+    expect(plan.conflicts).toEqual([]);
+    expect(plan.pending.map((item) => `${item.subjectId}:${item.dimension}:${item.reason}`).sort()).toEqual([
+      'AF-000019:color:proposed',
+      'AF-000019:severity:proposed',
+      'AF-000019:severity:proposed',
+      'CQ-000007:color:unknown',
+      'CQ-000009:paint_scope:unauthorized',
+    ]);
+    expect(plan.pending.some((item) => item.subjectId === 'AF-000001' || item.subjectId === 'CQ-000001')).toBe(false);
+    await transaction(async (sql) => {
+      const receipt = await executeHumanCopy(openEnv, source, sql);
+      expect(receipt.githubWrites).toBe(0);
+      expect(receipt.readStore).toBe('github');
+      expect(receipt.writeStore).toBe('github');
+      expect(receipt.equivalent).toBe(false);
+      expect(receipt.incomplete).toEqual(['AF-000098']);
+      expect(receipt.copyComplete).toBe(false);
+      expect(resolveCalibrationStores(openEnv)).toEqual({ read: 'github', write: 'github' });
+      const lines = await sql.query(
+        `SELECT line_id, price_mxn, provenance FROM calibration.line_item WHERE subject_id = 'AF-000032' ORDER BY line_id`,
+      ) as Array<{ line_id: string; price_mxn: number; provenance: string }>;
+      expect(lines).toEqual([
+        { line_id: 'L01', price_mxn: 4500, provenance: 'human_quote' },
+        { line_id: 'L02', price_mxn: 4000, provenance: 'human_quote' },
+        { line_id: 'L03', price_mxn: 4500, provenance: 'human_quote' },
+        { line_id: 'L04', price_mxn: 6500, provenance: 'human_quote' },
+      ]);
+      const notes = await sql.query(
+        `SELECT kind, annotation_key, state, body FROM calibration.annotation WHERE subject_id = 'AF-000032' ORDER BY kind, annotation_key`,
+      ) as Array<{ kind: string; annotation_key: string; state: string; body: Record<string, unknown> }>;
+      expect(notes).toEqual([
+        expect.objectContaining({ kind: 'intervention', annotation_key: 'IR-000001', state: 'recorded' }),
+        expect.objectContaining({ kind: 'viability', annotation_key: 'IV-000001', state: 'recorded' }),
+      ]);
+      const zone = notes.find((item) => item.annotation_key === 'IV-000001')?.body;
+      const part = notes.find((item) => item.annotation_key === 'IR-000001')?.body;
+      expect(zone).toMatchObject({
+        viability: 'non_repairable',
+        authorized_treatment: 'replace',
+        provenance: 'human_declaration',
+        authorization: 'authorized_intake',
+        actor_key: actor,
+        zone: 'puerta trasera derecha',
+      });
+      expect(part).toMatchObject({
+        line_id: 'L01',
+        zone: 'puerta trasera derecha',
+        amount_mxn: 4500,
+        provenance: 'human_declaration',
+        authorization: 'authorized_intake',
+        actor_key: actor,
+      });
+      const stored = await sql.query(
+        `SELECT document_sha256, integrity FROM calibration.subject s JOIN calibration.source_document d USING (subject_id) WHERE s.subject_id = 'AF-000032'`,
+      ) as Array<{ document_sha256: string; integrity: string }>;
+      expect(stored[0]).toEqual({
+        document_sha256: createHash('sha256').update(raw032).digest('hex'),
+        integrity: 'complete',
+      });
+      expect(await findComparableLines(sql, { model: 'Jetta', part: 'salpicadera', treatment: 'repair_paint' })).toEqual([
+        { subjectId: 'AF-000001', priceMxn: 3900, provenance: 'human_quote' },
+      ]);
+      expect(await findComparableLines(sql, { model: 'Jetta', part: 'color_change', treatment: 'color_change' })).toEqual([
+        { subjectId: 'CQ-000009', priceMxn: 35000, provenance: 'human_quote' },
+      ]);
+      expect(await findApprovedAnnotations(sql, { subjectId: 'AF-000032', kind: 'viability' })).toEqual([
+        { key: 'IV-000001', classification: 'non_repairable' },
+      ]);
+      expect(await findApprovedAnnotations(sql, { subjectId: 'AF-000032', kind: 'intervention' })).toEqual([
+        { key: 'IR-000001', classification: 'authorized_intake' },
+      ]);
+      expect(await findApprovedAnnotations(sql, { subjectId: 'AF-000019', kind: 'severity' })).toEqual([]);
+      expect(await findApprovedAnnotations(sql, { subjectId: 'CQ-000007', kind: 'color' })).toEqual([]);
+      expect(await findApprovedAnnotations(sql, { subjectId: 'CQ-000001', kind: 'paint_scope' })).toEqual([
+        { key: 'PS-000001', classification: 'authenticated_owner' },
+        { key: 'PS-000002', classification: 'authenticated_owner' },
+      ]);
+      expect(await findApprovedAnnotations(sql, { subjectId: 'CQ-000009', kind: 'paint_scope' })).toEqual([]);
+      const states = await sql.query(
+        `SELECT subject_id, kind, state FROM calibration.annotation WHERE subject_id IN ('AF-000019', 'CQ-000007', 'CQ-000009') ORDER BY subject_id, kind, annotation_key`,
+      ) as Array<{ subject_id: string; kind: string; state: string }>;
+      expect(states).toEqual([
+        { subject_id: 'AF-000019', kind: 'color', state: 'proposed' },
+        { subject_id: 'AF-000019', kind: 'severity', state: 'proposed' },
+        { subject_id: 'AF-000019', kind: 'severity', state: 'proposed' },
+        { subject_id: 'CQ-000007', kind: 'color', state: 'pending' },
+        { subject_id: 'CQ-000007', kind: 'paint_scope', state: 'recorded' },
+        { subject_id: 'CQ-000009', kind: 'paint_scope', state: 'pending' },
+      ]);
+      const untouched = await sql.query(
+        `SELECT integrity FROM calibration.subject WHERE subject_id IN ('AF-000001', 'AF-000036', 'AF-000050', 'AF-000098') ORDER BY subject_id`,
+      ) as Array<{ integrity: string }>;
+      expect(untouched.map((row) => row.integrity)).toEqual(['complete', 'complete', 'complete', 'incomplete']);
+      throw new Error('rollback-contract-fidelity');
+    }).catch((err: Error) => {
+      if (!/rollback-contract-fidelity/.test(err.message)) throw err;
+    });
+    expect((await readRelationalSummary(db)).caseCount).toBe(0);
   });
 
   it('mide resumen, página, búsqueda, detalle y alta frente al lector de GitHub', async () => {
