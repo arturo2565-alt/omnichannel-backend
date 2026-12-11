@@ -1,5 +1,13 @@
 import { migrationUsesSsl, redactDatabaseUrl } from '../../config/db-synchronize';
 import type { CalibrationArchive } from '../calibration-query';
+import {
+  notePhotoSign,
+  notePostgresConnect,
+  notePostgresCoverage,
+  notePostgresRevision,
+  notePostgresSnapshot,
+  notePostgresSql,
+} from '../calibration-read-meter';
 import { VISUAL_PRESENTATION_PATH } from '../presentation-index';
 import {
   resolveCalibrationStores,
@@ -254,7 +262,7 @@ export async function openCertifiedPostgresArchive(
     throw new Error('calibration relational: cobertura unavailable.');
   }
   assertShadowConnection(env, String(env.DATABASE_URL ?? ''));
-  const { readCalibrationRepositoryRevision } = await import('../calibration-query-source.js');
+  const { fetchPrivatePhoto, readCalibrationRepositoryRevision, signAuthenticatedDelivery } = await import('../calibration-query-source.js');
   const { Client } = await import('pg');
   const url = String(env.DATABASE_URL ?? '');
   const client = new Client({
@@ -262,21 +270,45 @@ export async function openCertifiedPostgresArchive(
     ssl: migrationUsesSsl(url, env.DATABASE_SSL) ? { rejectUnauthorized: false } : false,
   });
   try {
+    const connectStarted = Date.now();
     await client.connect();
+    notePostgresConnect(Date.now() - connectStarted);
     const db: SqlRunner = {
-      query: (sql, params) => client.query(sql, params ? [...params] : []).then((result) => result.rows),
+      query: async (sql, params) => {
+        const started = Date.now();
+        try {
+          const result = await client.query(sql, params ? [...params] : []);
+          return result.rows;
+        } finally {
+          notePostgresSql(Date.now() - started);
+        }
+      },
     };
     let revision: string | null = null;
+    const revisionStarted = Date.now();
     try {
       revision = String(await readCalibrationRepositoryRevision(env)).trim().toLowerCase();
     } catch {
       revision = null;
     }
+    notePostgresRevision(Date.now() - revisionStarted);
+    const coverageStarted = Date.now();
     const decision = await evaluatePostgresCoverage(db, revision);
+    notePostgresCoverage(Date.now() - coverageStarted);
     if (!decision.open) {
       throw new Error(`calibration relational: cobertura ${decision.reason}.`);
     }
-    return archiveFromHumanSnapshot(await loadHumanReadSnapshot(db));
+    const snapshotStarted = Date.now();
+    const snapshot = await loadHumanReadSnapshot(db);
+    notePostgresSnapshot(Date.now() - snapshotStarted);
+    return archiveFromHumanSnapshot(snapshot, (locator) => {
+      const signStarted = Date.now();
+      return fetchPrivatePhoto(locator, fetch, (item) => {
+        const signed = signAuthenticatedDelivery(env, item);
+        notePhotoSign(Date.now() - signStarted);
+        return signed;
+      });
+    });
   } finally {
     await client.end().catch(() => undefined);
   }

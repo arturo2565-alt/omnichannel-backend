@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
-import type { CalibrationArchive } from '../calibration-query';
+import { CalibrationQueryError, readCalibrationPhoto, type CalibrationArchive } from '../calibration-query';
+import { calibrationQueryAccess } from '../calibration-access';
+import { fetchPrivatePhoto } from '../calibration-query-source';
+import { measureCalibrationRead, notePhotoSign, notePostgresConnect } from '../calibration-read-meter';
 import {
   CENTRO_SHADOW_READS,
   HUMAN_CORPUS_CONTRACT,
@@ -22,6 +25,7 @@ import {
   planIncrementalSync,
   planPostgresReadPilot,
   postgresReadPilotIsOpen,
+  relationalPhotoLocatorAllowed,
   prepareHumanReadProjection,
   projectHumanCorpus,
   readProjectionIsOpen,
@@ -962,5 +966,151 @@ describe('cobertura de la lectura PostgreSQL', () => {
     await expect(evaluatePostgresCoverage({
       async query() { throw new Error('db'); },
     }, STAGING_HUMAN_REVISION)).resolves.toEqual({ open: false, reason: 'unavailable' });
+  });
+});
+
+describe('fotografías del lector PostgreSQL', () => {
+  const photos = ['IMG-000001', 'IMG-000002', 'IMG-000003', 'IMG-000004'].map((photoId, index) => {
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, index + 1]);
+    const contentSha256 = createHash('sha256').update(bytes).digest('hex');
+    return { photoId, bytes, contentSha256 };
+  });
+
+  function card(subjectId: string) {
+    return {
+      documents: [{
+        subjectId,
+        channel: 'af' as const,
+        documentSha256: sha,
+        original: visual(subjectId, 'Jetta', 'archived_private', '2026-03-01T00:00:00.000Z', photos.map((item) => item.photoId)),
+      }],
+      annotations: [],
+      photographs: photos.map((item) => ({
+        subjectId,
+        photoId: item.photoId,
+        contentSha256: item.contentSha256,
+        storageStatus: 'verified',
+        assetPublicId: `pegazuz_calibration/${subjectId}/${item.contentSha256.slice(0, 32)}`,
+        assetVersion: 4,
+        mimeType: 'image/png' as const,
+        sizeBytes: item.bytes.length,
+        deliveryType: 'authenticated',
+        storageProvider: 'cloudinary',
+      })),
+      evidence: null,
+      sources: {
+        'data/evidence/repairs/RQ-000001/manifests/EV-000001.json': '{"subject_id":"RQ-000001"}',
+        'data/evidence/repairs/RQ-000001/reviews/RV-000001.json': '{"subject_id":"RQ-000001"}',
+      },
+    };
+  }
+
+  function signed(locator: { publicId: string; version: number; format: string }) {
+    return `https://res.cloudinary.com/example/image/authenticated/s--short--/v${locator.version}/${locator.publicId}.${locator.format}`;
+  }
+
+  function deliver(bodyFor: (sha256: string) => { status: number; bytes: Buffer }) {
+    return archiveFromHumanSnapshot(card('AF-000032'), (locator) => fetchPrivatePhoto(
+      locator,
+      async () => {
+        const body = bodyFor(locator.sha256);
+        return new Response(body.bytes, { status: body.status });
+      },
+      () => signed(locator),
+    ));
+  }
+
+  it('entrega las cuatro fotografías con su MIME y su SHA-256', async () => {
+    const postgres = deliver((contentSha) => ({
+      status: 200,
+      bytes: photos.find((item) => item.contentSha256 === contentSha)?.bytes ?? Buffer.alloc(0),
+    }));
+    const delivered = [];
+    for (const item of photos) {
+      delivered.push(await readCalibrationPhoto(postgres, 'AF-000032', item.photoId));
+    }
+    expect(delivered.map((item) => item.mime)).toEqual(['image/png', 'image/png', 'image/png', 'image/png']);
+    expect(delivered.map((item) => createHash('sha256').update(item.bytes).digest('hex'))).toEqual(photos.map((item) => item.contentSha256));
+    expect(JSON.stringify(delivered.map((item) => item.bytes.length))).not.toContain('cloudinary');
+    expect(await postgres.read('data/evidence/repairs/RQ-000001/manifests/EV-000001.json')).toContain('RQ-000001');
+    expect(await postgres.read('data/evidence/repairs/RQ-000001/reviews/RV-000001.json')).toContain('RQ-000001');
+  });
+
+  it('rechaza imagen ausente, hash distinto, descarga fallida y localizador ajeno', async () => {
+    const postgres = deliver((contentSha) => ({
+      status: 200,
+      bytes: photos.find((item) => item.contentSha256 === contentSha)?.bytes ?? Buffer.alloc(0),
+    }));
+    await expect(readCalibrationPhoto(postgres, 'AF-000032', 'IMG-000009')).rejects.toMatchObject({ code: 'missing' });
+
+    const mismatched = deliver(() => ({ status: 200, bytes: Buffer.from('otra-imagen') }));
+    await expect(readCalibrationPhoto(mismatched, 'AF-000032', 'IMG-000001')).rejects.toMatchObject({
+      code: 'unavailable',
+      message: 'unavailable',
+    });
+
+    const rejected = deliver(() => ({ status: 403, bytes: Buffer.alloc(0) }));
+    await expect(readCalibrationPhoto(rejected, 'AF-000032', 'IMG-000001')).rejects.toMatchObject({ message: 'unavailable' });
+
+    const closed = archiveFromHumanSnapshot(card('AF-000032'));
+    await expect(closed.photo({
+      publicId: `pegazuz_calibration/AF-000032/${photos[0].contentSha256.slice(0, 32)}`,
+      version: 4,
+      format: 'png',
+      sha256: photos[0].contentSha256,
+    })).rejects.toBeInstanceOf(CalibrationQueryError);
+
+    let downloads = 0;
+    const guarded = archiveFromHumanSnapshot(card('AF-000032'), async () => {
+      downloads += 1;
+      return photos[0].bytes;
+    });
+    const foreign = `pegazuz_calibration/AF-900001/${photos[0].contentSha256.slice(0, 32)}`;
+    expect(relationalPhotoLocatorAllowed({
+      publicId: foreign,
+      version: 4,
+      format: 'png',
+      sha256: photos[0].contentSha256,
+    })).toBe(false);
+    await expect(guarded.photo({
+      publicId: foreign,
+      version: 4,
+      format: 'png',
+      sha256: photos[0].contentSha256,
+    })).rejects.toMatchObject({ message: 'unavailable' });
+    expect(downloads).toBe(0);
+    await expect(guarded.photo({
+      publicId: `pegazuz_calibration/AF-000032/${photos[0].contentSha256.slice(0, 32)}`,
+      version: 4,
+      format: 'png',
+      sha256: photos[0].contentSha256,
+    })).resolves.toEqual(photos[0].bytes);
+
+    const broken = card('AF-000050');
+    broken.photographs[0].mimeType = null;
+    const unverified = archiveFromHumanSnapshot(broken, async () => photos[0].bytes);
+    await expect(readCalibrationPhoto(unverified, 'AF-000050', 'IMG-000001')).rejects.toMatchObject({ code: 'missing' });
+  });
+
+  it('conserva la allowlist y separa los tiempos sin reutilizar el snapshot', async () => {
+    const env = {
+      PEGAZUZ_ENV: 'staging',
+      CALIBRATION_READ_ENABLED: 'true',
+      CALIBRATION_INGEST_ENABLED: 'false',
+      CALIBRATION_READ_ACTORS: 'owner@example.test',
+      RAILWAY_SERVICE_NAME: 'pegazuz-backend-staging',
+      RAILWAY_ENVIRONMENT_NAME: 'staging',
+    };
+    const owner = { userId: 'u', email: 'owner@example.test', tallerId: 't', role: 'owner' as const };
+    expect(calibrationQueryAccess(env, owner)).toBe('open');
+    expect(calibrationQueryAccess(env, { ...owner, role: 'agent' })).toBe('forbidden');
+    expect(calibrationQueryAccess(env, { ...owner, email: 'otro@example.test' })).toBe('forbidden');
+    const measured = await measureCalibrationRead(async () => {
+      notePostgresConnect(4);
+      notePhotoSign(2);
+    });
+    expect(measured.span.postgresConnectMs).toBe(4);
+    expect(measured.span.photoSignMs).toBe(2);
+    expect(JSON.stringify(measured.span)).not.toContain('cloudinary');
   });
 });

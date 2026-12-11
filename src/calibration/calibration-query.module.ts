@@ -171,8 +171,10 @@ export class CalibrationQueryController {
       if (access === 'forbidden') throw new CalibrationQueryError('forbidden');
       const stores = resolveCalibrationStores(process.env);
       if (stores.read === 'postgres') {
-        const archive = await openCertifiedPostgresArchive(process.env);
-        const measured = await measureCalibrationRead(() => work(archive));
+        const measured = await measureCalibrationRead(async () => {
+          const archive = await openCertifiedPostgresArchive(process.env);
+          return work(archive);
+        });
         this.logger.log(JSON.stringify({
           event: 'calibration_read',
           endpoint,

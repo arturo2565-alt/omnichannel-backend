@@ -11,8 +11,10 @@ import {
   readCalibrationRepair,
   readCalibrationSummary,
   type CalibrationArchive,
+  type PhotoLocator,
   type QueryList,
 } from '../calibration-query';
+import { evidencePublicIdAllowed } from '../evidence-cloudinary';
 import { colorSubjectPath } from '../color-annotation';
 import { internalDamageSubjectPath } from '../internal-damage';
 import { paintScopeSubjectPath } from '../paint-scope-annotation';
@@ -872,6 +874,11 @@ export function filesOfHumanSnapshot(snapshot: HumanReadSnapshot): Record<string
     ?? JSON.stringify(opportunityIndex(snapshot.documents, 'rq'));
   files['data/commercial/index.json'] = snapshot.sources?.['data/commercial/index.json']
     ?? JSON.stringify(opportunityIndex(snapshot.documents, 'cq'));
+  if (snapshot.sources) {
+    for (const [path, body] of Object.entries(snapshot.sources)) {
+      if (EVIDENCE_ARCHIVE_PATH.test(path)) files[path] = body;
+    }
+  }
   if (snapshot.sources?.['data/evidence/index.json']) {
     files['data/evidence/index.json'] = snapshot.sources['data/evidence/index.json'];
   } else if (snapshot.evidence) {
@@ -889,14 +896,44 @@ export function filesOfHumanSnapshot(snapshot: HumanReadSnapshot): Record<string
   return files;
 }
 
-export function archiveFromHumanSnapshot(snapshot: HumanReadSnapshot): CalibrationArchive {
+const EVIDENCE_ARCHIVE_PATH = /^data\/evidence\/(?:repairs|commercial)\/(?:RQ|CQ)-\d{6}\/(?:manifests\/EV-\d{6}|reviews\/RV-\d{6})\.json$/;
+
+export function relationalPhotoLocatorAllowed(locator: PhotoLocator | null | undefined): boolean {
+  if (!locator) return false;
+  const sha = locator.sha256;
+  if (!/^[a-f0-9]{64}$/.test(sha)) return false;
+  if (locator.format !== 'jpg' && locator.format !== 'png' && locator.format !== 'webp') return false;
+  if (!Number.isInteger(locator.version) || locator.version < 1) return false;
+  const id = locator.publicId;
+  if (id.includes('probe') || id.includes('AF-900') || id.includes('..') || id.includes('://')) return false;
+  const prefix = sha.slice(0, 32);
+  const card = id.match(/^pegazuz_calibration\/(AF-\d{6})\/([a-f0-9]{32})$/);
+  if (card) {
+    const number = Number(card[1].slice(3));
+    return number > 0 && number < SYNTHETIC_SUBJECT_BAND && card[2] === prefix;
+  }
+  return evidencePublicIdAllowed(id) && id.endsWith(`/${prefix}`);
+}
+
+export function archiveFromHumanSnapshot(
+  snapshot: HumanReadSnapshot,
+  download?: (locator: PhotoLocator) => Promise<Buffer>,
+): CalibrationArchive {
   const files = filesOfHumanSnapshot(snapshot);
   return {
     async read(path: string) {
       return files[path] ?? null;
     },
-    async photo() {
-      throw new CalibrationQueryError('unavailable');
+    async photo(locator: PhotoLocator) {
+      if (!download || !relationalPhotoLocatorAllowed(locator)) {
+        throw new CalibrationQueryError('unavailable');
+      }
+      try {
+        return await download(locator);
+      } catch (err) {
+        if (err instanceof CalibrationQueryError) throw err;
+        throw new CalibrationQueryError('unavailable');
+      }
     },
   };
 }

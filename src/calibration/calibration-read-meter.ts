@@ -20,6 +20,12 @@ export type CalibrationReadSpan = {
   photoReads: number;
   photoMs: number;
   photoBytes: number;
+  photoSignMs: number;
+  postgresConnectMs: number;
+  postgresRevisionMs: number;
+  postgresCoverageMs: number;
+  postgresSnapshotMs: number;
+  postgresSqlMs: number;
   githubOpenAt: number | null;
 };
 
@@ -43,6 +49,12 @@ export function emptyCalibrationSpan(): CalibrationReadSpan {
     photoReads: 0,
     photoMs: 0,
     photoBytes: 0,
+    photoSignMs: 0,
+    postgresConnectMs: 0,
+    postgresRevisionMs: 0,
+    postgresCoverageMs: 0,
+    postgresSnapshotMs: 0,
+    postgresSqlMs: 0,
     githubOpenAt: null,
   };
 }
@@ -98,6 +110,42 @@ export function notePhotoFetch(elapsedMs: number, bytes: number): void {
   span.photoReads += 1;
   span.photoMs += elapsedMs;
   span.photoBytes += bytes;
+}
+
+export function notePhotoSign(elapsedMs: number): void {
+  const span = storage.getStore();
+  if (!span) return;
+  span.photoSignMs += elapsedMs;
+}
+
+export function notePostgresConnect(elapsedMs: number): void {
+  const span = storage.getStore();
+  if (!span) return;
+  span.postgresConnectMs += elapsedMs;
+}
+
+export function notePostgresRevision(elapsedMs: number): void {
+  const span = storage.getStore();
+  if (!span) return;
+  span.postgresRevisionMs += elapsedMs;
+}
+
+export function notePostgresCoverage(elapsedMs: number): void {
+  const span = storage.getStore();
+  if (!span) return;
+  span.postgresCoverageMs += elapsedMs;
+}
+
+export function notePostgresSnapshot(elapsedMs: number): void {
+  const span = storage.getStore();
+  if (!span) return;
+  span.postgresSnapshotMs += elapsedMs;
+}
+
+export function notePostgresSql(elapsedMs: number): void {
+  const span = storage.getStore();
+  if (!span) return;
+  span.postgresSqlMs += elapsedMs;
 }
 
 export function publicCalibrationSpan(span: CalibrationReadSpan): Omit<CalibrationReadSpan, 'githubOpenAt'> {
