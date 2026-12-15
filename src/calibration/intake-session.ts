@@ -46,7 +46,9 @@ import {
   rememberSemanticInterpretation,
   semanticCacheKey,
   semanticModeOf,
+  semanticReadingPromotable,
   semanticUsage,
+  SEMANTIC_WITHHELD_NOTE,
   type SemanticReading,
   type SemanticView,
 } from './intake-semantic';
@@ -325,13 +327,17 @@ export async function composeIntake(
       const reading = interpretSemanticProposal(proposed, text);
       if (!cached) modelMs = Date.now() - startedModel;
       const latencyMs = cached ? 0 : usage.latencyMs ?? modelMs;
+      const comparison = reading.accepted ? compareIntakeReadings(baseline, reading) : null;
       if (!reading.accepted) {
         semantic = semanticView('recovered', false, latencyMs, usage, reading, null, Boolean(cached));
-      } else if (semanticMode === 'primary') {
+      } else if (semanticMode === 'primary' && semanticReadingPromotable(reading, baseline)) {
         draft = applySemanticReading(draft, reading, images.length);
-        semantic = semanticView('primary', true, latencyMs, usage, reading, compareIntakeReadings(baseline, reading), Boolean(cached));
+        semantic = semanticView('primary', true, latencyMs, usage, reading, comparison, Boolean(cached));
+      } else if (semanticMode === 'primary') {
+        semantic = semanticView('primary', false, latencyMs, usage, reading, comparison, Boolean(cached));
+        semantic.notes = [SEMANTIC_WITHHELD_NOTE, ...semantic.notes];
       } else {
-        semantic = semanticView('evaluate', false, latencyMs, usage, reading, compareIntakeReadings(baseline, reading), Boolean(cached));
+        semantic = semanticView('evaluate', false, latencyMs, usage, reading, comparison, Boolean(cached));
       }
     } catch {
       modelMs = Date.now() - startedModel;

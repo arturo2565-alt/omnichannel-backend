@@ -17,14 +17,114 @@ const AUTHORITY = new Set([
   'humanvalidated', 'authorization', 'authenticated_owner', 'email', 'role', 'price',
   'intakereviewed', 'reviewtoken', 'amount_mxn', 'quoted_total', 'quoted_total_mxn',
 ]);
-const ROOT_KEYS = new Set(['vehicle', 'color', 'lines', 'conditions', 'ambiguities']);
-const VEHICLE_KEYS = new Set(['declared', 'inferred']);
-const DECLARED_KEYS = new Set(['make', 'model', 'year']);
-const INFERRED_KEYS = new Set(['make', 'model', 'evidence']);
-const COLOR_KEYS = new Set(['exterior', 'paintSystem', 'evidence']);
-const LINE_KEYS = new Set(['part', 'scope', 'treatment', 'charge', 'severity', 'viability', 'priceMxn', 'customerSupplied', 'evidence']);
-const TEXT_KEYS = new Set(['text', 'evidence']);
-const AMBIGUITY_KEYS = new Set(['message', 'evidence']);
+type SchemaNode = {
+  properties?: Record<string, SchemaNode>;
+  items?: SchemaNode;
+};
+
+/** Esquema único: lo recibe el modelo y de aquí salen las claves que valida el servidor. */
+export const SEMANTIC_RESPONSE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['vehicle', 'color', 'lines', 'conditions', 'ambiguities'],
+  properties: {
+    vehicle: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['declared', 'inferred'],
+      properties: {
+        declared: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['make', 'model', 'year'],
+          properties: {
+            make: { type: ['string', 'null'] },
+            model: { type: ['string', 'null'] },
+            year: { type: ['integer', 'null'] },
+          },
+        },
+        inferred: {
+          type: ['object', 'null'],
+          additionalProperties: false,
+          required: ['make', 'model', 'evidence'],
+          properties: {
+            make: { type: 'string' },
+            model: { type: 'string' },
+            evidence: { type: 'string' },
+          },
+        },
+      },
+    },
+    color: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['exterior', 'paintSystem', 'evidence'],
+      properties: {
+        exterior: { type: ['string', 'null'] },
+        paintSystem: { type: ['string', 'null'], enum: ['STANDARD', 'PEARL_TRICOAT', 'SPECIAL_MATTE', null] },
+        evidence: { type: 'string' },
+      },
+    },
+    lines: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['part', 'scope', 'treatment', 'charge', 'severity', 'viability', 'priceMxn', 'customerSupplied', 'evidence'],
+        properties: {
+          part: { type: 'string' },
+          scope: { type: ['string', 'null'] },
+          treatment: { type: 'string', enum: ['repair_paint', 'paint', 'replace_paint', 'replace', 'mount_and_paint', 'mount'] },
+          charge: { type: 'string', enum: ['work', 'replacement_part'] },
+          severity: { type: ['string', 'null'], enum: ['medio_leve', 'medio_fuerte', 'fuerte', 'leve', 'medio', null] },
+          viability: { type: ['string', 'null'], enum: ['repairable', 'non_repairable', 'uncertain', 'unknown', null] },
+          priceMxn: { type: 'integer' },
+          customerSupplied: { type: 'boolean' },
+          evidence: { type: 'string' },
+        },
+      },
+    },
+    conditions: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['text', 'evidence'],
+        properties: {
+          text: { type: 'string' },
+          evidence: { type: 'string' },
+        },
+      },
+    },
+    ambiguities: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['message', 'evidence'],
+        properties: {
+          message: { type: 'string' },
+          evidence: { type: 'string' },
+        },
+      },
+    },
+  },
+} as const;
+
+function propertyNames(node: SchemaNode | undefined): Set<string> {
+  return new Set(Object.keys(node?.properties ?? {}));
+}
+
+const schemaNode = SEMANTIC_RESPONSE_SCHEMA as SchemaNode;
+const ROOT_KEYS = propertyNames(schemaNode);
+const VEHICLE_KEYS = propertyNames(schemaNode.properties?.vehicle);
+const DECLARED_KEYS = propertyNames(schemaNode.properties?.vehicle.properties?.declared);
+const INFERRED_KEYS = propertyNames(schemaNode.properties?.vehicle.properties?.inferred);
+const COLOR_KEYS = propertyNames(schemaNode.properties?.color);
+const LINE_KEYS = propertyNames(schemaNode.properties?.lines.items);
+const TEXT_KEYS = propertyNames(schemaNode.properties?.conditions.items);
+const AMBIGUITY_KEYS = propertyNames(schemaNode.properties?.ambiguities.items);
+const FINANCIAL_GAPS = new Set(['precio_no_entero', 'total_distinto', 'importe_omitido', 'importe_sin_respaldo', 'importe_duplicado']);
 
 /** Solo confirma una marca que el modelo ya propuso. No lee la cotización. */
 const CATALOG_MAKES = new Map<string, string>([
@@ -61,6 +161,8 @@ export const SEMANTIC_INSTRUCTION = [
   'Un encabezado de tratamiento cubre las partidas que lo siguen hasta el próximo encabezado.',
   'Conserva la ortografía de la pieza. No la corrijas hacia un catálogo.',
   'Si la severidad o la viabilidad no están escritas, déjalas en null.',
+  'Usa solo las claves de este esquema. Una clave distinta invalida la respuesta.',
+  JSON.stringify(SEMANTIC_RESPONSE_SCHEMA),
 ].join('\n');
 
 export type SemanticInference = {
@@ -79,8 +181,9 @@ export type SemanticComparison = {
   groupedTreatments: number;
 };
 
-export const SEMANTIC_INTERPRETER_VERSION = 'cal-050b';
-export const SEMANTIC_SCHEMA_VERSION = 'intake-semantic-v1';
+export const SEMANTIC_INTERPRETER_VERSION = 'cal-054b';
+export const SEMANTIC_SCHEMA_VERSION = 'intake-semantic-v2';
+export const SEMANTIC_WITHHELD_NOTE = 'La interpretación quedó incompleta o en conflicto. Se conservó la lectura determinista.';
 
 export type SemanticAssistedLine = {
   part: string;
@@ -302,10 +405,10 @@ export function assistedSemanticReading(reading: SemanticReading): SemanticAssis
 }
 
 export function compareIntakeReadings(deterministic: IntakeDraft, reading: SemanticReading): SemanticComparison {
-  const deterministicKeys = new Map(deterministic.lines.map((line) => [lineKey(line), line.treatment]));
+  const deterministicKeys = new Map(deterministic.lines.map((line) => [fold(line.part), line.treatment]));
   let treatmentDifferences = 0;
   for (const line of reading.lines) {
-    const prior = deterministicKeys.get(lineKey(line));
+    const prior = deterministicKeys.get(fold(line.part));
     if (prior && prior !== line.treatment) treatmentDifferences += 1;
   }
   return {
@@ -317,6 +420,29 @@ export function compareIntakeReadings(deterministic: IntakeDraft, reading: Seman
     linkDifferences: reading.linkDifferences,
     groupedTreatments: reading.groupedTreatments,
   };
+}
+
+export function semanticReadingPromotable(reading: SemanticReading, baseline?: IntakeDraft): boolean {
+  if (!reading.accepted || !reading.complete) return false;
+  if (reading.omittedAmounts !== 0 || reading.unsupportedClaims !== 0 || reading.linkDifferences !== 0) return false;
+  if (reading.gaps.some((gap) => FINANCIAL_GAPS.has(gap))) return false;
+  const sum = reading.lines.reduce((total, line) => total + line.priceMxn, 0);
+  if (reading.declaredTotal != null && sum !== reading.declaredTotal) return false;
+  if (!baseline) return true;
+  if (compareIntakeReadings(baseline, reading).treatmentDifferences > 0) return false;
+  if (baseline.totalMxn != null && reading.declaredTotal != null && baseline.totalMxn !== reading.declaredTotal) return false;
+  const covered = new Map<string, number>();
+  for (const line of reading.lines) {
+    const key = `${fold(line.part)}|${line.priceMxn}`;
+    covered.set(key, (covered.get(key) ?? 0) + 1);
+  }
+  for (const line of baseline.lines) {
+    const key = `${fold(line.part)}|${line.priceMxn}`;
+    const left = covered.get(key) ?? 0;
+    if (left < 1) return false;
+    covered.set(key, left - 1);
+  }
+  return true;
 }
 
 export function applySemanticReading(base: IntakeDraft, reading: SemanticReading, photoCount: number): IntakeDraft {
@@ -648,7 +774,12 @@ function citedName(value: unknown, source: string): string | null | 'reject' {
   if (typeof value !== 'string') return 'reject';
   const text = value.trim();
   if (!text || text.length > 40) return 'reject';
-  return wordsIn(text, source) ? text : null;
+  if (wordsIn(text, source)) return text;
+  if (/^\d{1,2}$/.test(text)) {
+    const withoutMoney = source.replace(/\$\s*\d[\d,]*(?:\.\d{2})?/g, ' ');
+    return new RegExp(`(?:^|\\D)${text}(?:\\D|$)`).test(withoutMoney) ? text : null;
+  }
+  return null;
 }
 
 function citedYear(value: unknown, source: string): number | null | 'reject' {
