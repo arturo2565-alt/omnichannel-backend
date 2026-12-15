@@ -41,15 +41,26 @@ export class IntakeController {
     try {
       return await work();
     } catch (err) {
-      if (err instanceof IntakeAccessError) {
-        if (err.code === 'hidden') throw new NotFoundException();
-        if (err.code === 'forbidden') throw new ForbiddenException();
-        if (err.code === 'unauthorized') throw new UnauthorizedException();
-        if (err.code === 'rejected' || err.code === 'invalid') throw new BadRequestException();
-      }
-      throw new BadRequestException();
+      throwIntakeHttp(err);
     }
   }
+}
+
+export function throwIntakeHttp(err: unknown): never {
+  if (err instanceof IntakeAccessError) {
+    if (err.code === 'hidden') throw new NotFoundException();
+    if (err.code === 'forbidden') throw new ForbiddenException();
+    if (err.code === 'unauthorized') throw new UnauthorizedException();
+    if (err.code === 'INTAKE_PHOTO_CACHE_MISS') {
+      throw new BadRequestException({
+        statusCode: 400,
+        code: 'INTAKE_PHOTO_CACHE_MISS',
+        message: 'INTAKE_PHOTO_CACHE_MISS',
+      });
+    }
+    if (err.code === 'rejected' || err.code === 'invalid') throw new BadRequestException();
+  }
+  throw new BadRequestException();
 }
 
 export function parseBody(body: unknown): IntakeBody {

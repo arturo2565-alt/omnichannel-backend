@@ -145,7 +145,7 @@ export type PreparedIntake = {
 };
 
 export class IntakeAccessError extends Error {
-  readonly code: 'hidden' | 'forbidden' | 'unauthorized' | 'rejected' | 'invalid';
+  readonly code: 'hidden' | 'forbidden' | 'unauthorized' | 'rejected' | 'invalid' | 'INTAKE_PHOTO_CACHE_MISS';
   constructor(code: IntakeAccessError['code']) {
     super(code);
     this.name = 'IntakeAccessError';
@@ -957,22 +957,56 @@ function rememberPhoto(actorId: string, held: HeldPhoto): void {
   photoHoldBytes += held.bytes.length;
 }
 
+function dropHeldPhoto(key: string): void {
+  const stored = photoHold.get(key);
+  if (!stored) return;
+  photoHold.delete(key);
+  photoHoldBytes -= stored.bytes.length;
+}
+
+function anotherActorHolds(actorId: string, sha: string): boolean {
+  const own = photoHoldKey(actorId, sha);
+  const suffix = `\n${sha}`;
+  for (const key of photoHold.keys()) {
+    if (key !== own && key.endsWith(suffix)) return true;
+  }
+  return false;
+}
+
 function recallPhoto(actorId: string, claimed: string, now = Date.now()): { held: HeldPhoto; shaMs: number } | null {
   const key = photoHoldKey(actorId, claimed);
   const stored = photoHold.get(key);
   if (!stored) return null;
   if (now - stored.at > PHOTO_HOLD_TTL_MS) {
-    photoHold.delete(key);
-    photoHoldBytes -= stored.bytes.length;
+    dropHeldPhoto(key);
     return null;
   }
   const checked = digestBytes(stored.bytes);
   if (checked.sha256 !== claimed || checked.sha256 !== stored.sha256) {
-    photoHold.delete(key);
-    photoHoldBytes -= stored.bytes.length;
+    dropHeldPhoto(key);
     return null;
   }
   return { held: stored, shaMs: checked.shaMs };
+}
+
+function requireHeldPhoto(actorId: string, claimed: string): { held: HeldPhoto; shaMs: number } {
+  const key = photoHoldKey(actorId, claimed);
+  const stored = photoHold.get(key);
+  if (stored && Date.now() - stored.at > PHOTO_HOLD_TTL_MS) {
+    dropHeldPhoto(key);
+    if (anotherActorHolds(actorId, claimed)) throw new IntakeAccessError('invalid');
+    throw new IntakeAccessError('INTAKE_PHOTO_CACHE_MISS');
+  }
+  if (stored) {
+    const checked = digestBytes(stored.bytes);
+    if (checked.sha256 !== claimed || checked.sha256 !== stored.sha256) {
+      dropHeldPhoto(key);
+      throw new IntakeAccessError('invalid');
+    }
+    return { held: stored, shaMs: checked.shaMs };
+  }
+  if (anotherActorHolds(actorId, claimed)) throw new IntakeAccessError('invalid');
+  throw new IntakeAccessError('INTAKE_PHOTO_CACHE_MISS');
 }
 
 function readPhotos(value: unknown, actorId: string | undefined): {
@@ -1000,8 +1034,7 @@ function readPhotos(value: unknown, actorId: string | undefined): {
     const claimed = typeof record.sha256 === 'string' && PHOTO_SHA.test(record.sha256) ? record.sha256 : null;
     if (typeof record.dataBase64 !== 'string') {
       if (!claimed || !actorId) throw new IntakeAccessError('invalid');
-      const hit = recallPhoto(actorId, claimed);
-      if (!hit) throw new IntakeAccessError('invalid');
+      const hit = requireHeldPhoto(actorId, claimed);
       shaMs += hit.shaMs;
       reusedPhotos += 1;
       images.push(hit.held.bytes);

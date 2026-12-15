@@ -12,9 +12,9 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { minimalDecodablePng } from './calibration-image-archive.service';
 import { extractHumanIntake, readGroundedExtraction, readModelSuggestion } from './intake-extract';
 import { isAgentIntake, storedIntakeOrigin } from './intake-origin';
-import { clearPreparedPhotoCache, forgetExpiredPreparedPhotos, prepareHumanIntake, registerHumanIntake } from './intake-session';
+import { IntakeAccessError, clearPreparedPhotoCache, forgetExpiredPreparedPhotos, prepareHumanIntake, registerHumanIntake } from './intake-session';
 import { importPartIntervention, presentPartIntervention, type InterventionFiles } from './part-intervention';
-import { IntakeController, parseBody } from './intake.module';
+import { IntakeController, parseBody, throwIntakeHttp } from './intake.module';
 import { SeverityError, assertSeverityRead, assertSeverityWrite, type SeverityFiles } from './severity-annotation';
 import { InternalDamageError, assertInternalDamageWrite, type InternalDamageFiles } from './internal-damage';
 import { memoryGithub } from '../../test/calibration-memory-github';
@@ -65,6 +65,15 @@ function stagingEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 
 function photosOf(buffers: Buffer[]) {
   return buffers.map((bytes) => ({ dataBase64: bytes.toString('base64') }));
+}
+
+function httpBody(err: unknown): unknown {
+  try {
+    throwIntakeHttp(err);
+  } catch (error) {
+    const response = (error as { getResponse?: () => unknown }).getResponse;
+    return typeof response === 'function' ? response.call(error) : error;
+  }
 }
 
 function routed() {
@@ -282,12 +291,14 @@ describe('CAL-033 ingreso humano', () => {
     expect(recorded.timings.backendMs).toBeGreaterThanOrEqual(0);
     expect(recorded.timings.approvalMs).toBe(recorded.timings.verifyMs);
     const other = { ...owner, userId: 'owner-2' };
-    await expect(registerHumanIntake(env, other, {
+    const foreign = registerHumanIntake(env, other, {
       text: QUOTE,
       photos: [{ sha256: sha }],
       reviewToken: prepared.reviewToken,
       intakeReviewed: true,
-    }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' })).rejects.toMatchObject({ code: 'invalid' });
+    }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' });
+    await expect(foreign).rejects.toMatchObject({ code: 'invalid' });
+    await expect(foreign).rejects.not.toMatchObject({ code: 'INTAKE_PHOTO_CACHE_MISS' });
     const repeated = await registerHumanIntake(env, owner, {
       text: QUOTE,
       photos: [{ sha256: sha }],
@@ -297,12 +308,64 @@ describe('CAL-033 ingreso humano', () => {
     expect(repeated.disposition).toBe('ya_existe');
     expect(repeated.recordId).toBe(recorded.recordId);
     expect(forgetExpiredPreparedPhotos(Date.now() + 10 * 60 * 1000 + 1)).toBe(1);
-    await expect(registerHumanIntake(env, owner, {
+    const expired = registerHumanIntake(env, owner, {
       text: QUOTE,
       photos: [{ sha256: sha }],
       reviewToken: prepared.reviewToken,
       intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' });
+    await expect(expired).rejects.toMatchObject({ code: 'INTAKE_PHOTO_CACHE_MISS' });
+    const recovered = await registerHumanIntake(env, owner, {
+      text: QUOTE,
+      photos,
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' });
+    expect(recovered.disposition).toBe('ya_existe');
+    expect(recovered.recordId).toBe(recorded.recordId);
+  });
+
+  it('pide reenviar solo la foto expulsada y rechaza un SHA distinto sin ese código', async () => {
+    clearPreparedPhotoCache();
+    const route = routed();
+    const env = stagingEnv();
+    const buffers = Array.from({ length: 25 }, (_, index) => minimalDecodablePng([index + 1, 9, 12]));
+    const shas = buffers.map((bytes) => createHash('sha256').update(bytes).digest('hex'));
+    const photos = photosOf(buffers);
+    const prepared = await prepareHumanIntake(env, owner, { text: QUOTE, photos });
+    await expect(registerHumanIntake(env, owner, {
+      text: QUOTE,
+      photos: [{ sha256: shas[0] }],
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' })).rejects.toMatchObject({ code: 'INTAKE_PHOTO_CACHE_MISS' });
+    const restored = await registerHumanIntake(env, owner, {
+      text: QUOTE,
+      photos,
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' });
+    expect(restored.disposition).toBe('registrado');
+    expect(restored.photoArchive).toBe('archivado');
+    const before = route.github.files.size;
+    await expect(registerHumanIntake(env, owner, {
+      text: QUOTE,
+      photos: [{ dataBase64: photos[0].dataBase64, sha256: 'ab'.repeat(32) }],
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
     }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' })).rejects.toMatchObject({ code: 'invalid' });
+    expect(route.github.files.size).toBe(before);
+    expect(() => parseBody({ text: QUOTE, extra: true })).toThrow(expect.objectContaining({ code: 'rejected' }));
+    expect(httpBody(new IntakeAccessError('INTAKE_PHOTO_CACHE_MISS'))).toEqual({
+      statusCode: 400,
+      code: 'INTAKE_PHOTO_CACHE_MISS',
+      message: 'INTAKE_PHOTO_CACHE_MISS',
+    });
+    for (const err of [new IntakeAccessError('invalid'), new IntakeAccessError('rejected'), new Error('fallo')]) {
+      expect(JSON.stringify(httpBody(err))).not.toContain('INTAKE_PHOTO_CACHE_MISS');
+    }
+    expect(JSON.stringify(httpBody(new IntakeAccessError('forbidden')))).not.toContain('INTAKE_PHOTO_CACHE_MISS');
+    expect(JSON.stringify(httpBody(new IntakeAccessError('unauthorized')))).not.toContain('INTAKE_PHOTO_CACHE_MISS');
   });
 
   it('guarda la advertencia humana sin cambiar el precio ni el expediente histórico', async () => {
@@ -492,6 +555,8 @@ describe('CAL-033 ingreso humano', () => {
       intakeReviewed: true,
     }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' });
     expect(failed.disposition === 'error_recuperable' || failed.disposition === 'evidencia_pendiente').toBe(true);
+    expect(failed.disposition).not.toBe('registrado');
+    expect(failed.photoArchive).not.toBe('archivado');
     const retried = await registerHumanIntake(env, owner, {
       text,
       photos,
