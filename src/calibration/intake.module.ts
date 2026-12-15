@@ -22,7 +22,7 @@ import { isAgentIntake } from './intake-origin';
  * de ingesta y no entrega credenciales al navegador.
  */
 
-const ROOT_KEYS = new Set(['text', 'photos', 'corrections', 'reviewToken', 'intakeReviewed', 'applySuggestedVehicle', 'vehicleSuggestionProof', 'internalDamage', 'paintClass']);
+const ROOT_KEYS = new Set(['text', 'photos', 'corrections', 'reviewToken', 'intakeReviewed', 'applySuggestedVehicle', 'vehicleSuggestionProof', 'vehicleSuggestionReviewToken', 'intakeSession', 'internalDamage', 'paintClass']);
 
 @Controller('api/calibration/intake')
 @UseGuards(JwtAuthGuard)

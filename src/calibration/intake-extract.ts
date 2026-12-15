@@ -504,7 +504,7 @@ export function applyGroundedExtraction(draft: IntakeDraft, proposal: IntakeLine
 function amountAppears(source: string, amount: number): boolean {
   const plain = String(amount);
   const grouped = amount.toLocaleString('en-US');
-  const pattern = new RegExp(`(?:\\$\\s*${grouped}|\\$\\s*${plain}|\\b${plain}\\s*mxn\\b)(?:\\.00)?`, 'i');
+  const pattern = new RegExp(`(?:\\$\\s*${grouped}|\\$\\s*${plain}|\\b${plain}\\s*mxn\\b)(?:\\.00)?(?!\\d|,\\d|\\.\\d)`, 'i');
   return pattern.test(source);
 }
 

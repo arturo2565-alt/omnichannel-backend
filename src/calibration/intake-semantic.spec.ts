@@ -16,6 +16,7 @@ const CRETA = [
 ].join('\n');
 
 const owner = { userId: 'owner-1', email: 'dueno@ensayo.test', tallerId: 'taller-1', role: 'owner' as const };
+const intakeSession = 'sesion-ensayo';
 
 function env(mode: 'evaluate' | 'primary'): NodeJS.ProcessEnv {
   return {
@@ -112,16 +113,21 @@ describe('intérprete semántico', () => {
   });
 
   it('prepara la Creta con el intérprete y no la registra', async () => {
+    const deterministic = extractHumanIntake(CRETA, 0, '');
     const prepared = await prepareHumanIntake(env('primary'), owner, { text: CRETA }, {
       model: async () => proposal(),
     });
-    expect(prepared.disposition).toBe('listo_para_revisar');
-    expect(prepared.totalMxn).toBe(8000);
-    expect(prepared.totalSource).toBe('calculated_from_lines');
+    expect(prepared.disposition).toBe('requiere_correccion');
+    expect(prepared.totalMxn).toBe(deterministic.totalMxn);
+    expect(prepared.vehicle.variant).toBe(deterministic.vehicle.variant);
     expect(prepared.vehicle.make).toBeNull();
-    expect(prepared.semantic?.applied).toBe(true);
+    expect(JSON.stringify(prepared.vehicle)).not.toContain('Hyundai');
+    expect(prepared.semantic?.applied).toBe(false);
+    expect(prepared.semantic?.notes[0]).toMatch(/Se conservaron las partidas/);
     expect(prepared.semantic?.inferences[0].value).toBe('Hyundai');
-    expect(prepared.lines.map((item) => item.priceMxn)).toEqual([4900, 2400, 700]);
+    expect(prepared.lines.map((item) => [item.part, item.treatment, item.priceMxn])).toEqual(
+      deterministic.lines.map((item) => [item.part, item.treatment, item.priceMxn]),
+    );
     expect(prepared.externalCalls.model).toBe(1);
   });
 
@@ -367,12 +373,14 @@ describe('intérprete semántico', () => {
     expect(reading.colors.paintSystem).toBeNull();
     expect(semanticReadingPromotable(reading, deterministic)).toBe(true);
     const promoted = await prepareHumanIntake(env('primary'), owner, { text: exact }, { model: async () => fiatProposal() });
-    expect(promoted.semantic?.applied).toBe(true);
-    expect(promoted.vehicle).toMatchObject({ make: 'Fiat', model: 'Uno', year: 2020 });
-    expect(promoted.lines.map((item) => item.priceMxn)).toEqual([3800, 1900]);
-    expect(promoted.totalMxn).toBe(5700);
-    expect(promoted.totalSource).toBe('human_declaration');
-    expect(promoted.colors.paintSystem).toBeNull();
+    expect(promoted.semantic?.applied).toBe(false);
+    expect(promoted.vehicle).toMatchObject({ make: 'Fiat', model: 'Uno', year: 2020, variant: deterministic.vehicle.variant });
+    expect(promoted.lines.map((item) => [item.part, item.treatment, item.priceMxn])).toEqual(
+      deterministic.lines.map((item) => [item.part, item.treatment, item.priceMxn]),
+    );
+    expect(promoted.totalMxn).toBe(deterministic.totalMxn);
+    expect(promoted.totalSource).toBe(deterministic.totalSource);
+    expect(promoted.colors.paintSystem).toBe(deterministic.colors.paintSystem);
 
     const omitted = interpretSemanticProposal({
       ...fiatProposal(),
@@ -740,9 +748,10 @@ describe('intérprete semántico', () => {
     const fiatKept = applySuggestedVehicle(fiatDraft, fiatSuggestion!);
     expect(fiatKept.lines.map((item) => item.priceMxn)).toEqual(fiatDraft.lines.map((item) => item.priceMxn));
     expect(fiatKept.totalMxn).toBe(fiatDraft.totalMxn);
-    const before = await prepareHumanIntake(env('evaluate'), owner, { text: FIAT }, { model: async () => omitted });
+    const before = await prepareHumanIntake(env('evaluate'), owner, { text: FIAT, intakeSession }, { model: async () => omitted });
     const applied = await prepareHumanIntake(env('evaluate'), owner, {
       text: FIAT,
+      intakeSession: before.intakeSession,
       applySuggestedVehicle: true,
       reviewToken: before.reviewToken,
       vehicleSuggestionProof: before.semantic?.vehicleSuggestion?.proof,
@@ -893,12 +902,13 @@ describe('intérprete semántico', () => {
       ...fiatProposal(),
       lines: [line('Puerta trasera derecha', null, 'repair_paint', 'work', null, null, 3800, false, 'Puerta trasera derecha: $3,800')],
     };
-    const before = await prepareHumanIntake(env('evaluate'), owner, { text: FIAT }, { model: async () => omitted });
+    const before = await prepareHumanIntake(env('evaluate'), owner, { text: FIAT, intakeSession }, { model: async () => omitted });
     expect(before.totalMxn).toBe(5700);
     expect(before.lines.map((item) => item.priceMxn)).toEqual([3800, 1900]);
     const proof = before.semantic?.vehicleSuggestion?.proof ?? '';
     const applied = await prepareHumanIntake(env('evaluate'), owner, {
       text: FIAT,
+      intakeSession: before.intakeSession,
       applySuggestedVehicle: true,
       reviewToken: before.reviewToken,
       vehicleSuggestionProof: proof,
@@ -909,8 +919,9 @@ describe('intérprete semántico', () => {
     expect(applied.reviewToken).not.toBe(before.reviewToken);
     expect(applied.semantic?.applied).toBe(false);
     const writes: string[] = [];
-    const held = await registerHumanIntake(env('evaluate'), owner, {
+    await expect(registerHumanIntake(env('evaluate'), owner, {
       text: FIAT,
+      intakeSession: before.intakeSession,
       intakeReviewed: true,
       reviewToken: before.reviewToken,
       applySuggestedVehicle: true,
@@ -921,13 +932,12 @@ describe('intérprete semántico', () => {
         writes.push('register');
         return new Response('{}', { status: 201 });
       },
-    });
-    expect(held.disposition).toBe('requiere_correccion');
-    expect(held.recordId).toBeUndefined();
+    })).rejects.toMatchObject({ code: 'rejected' });
     expect(writes).toEqual([]);
 
     const stale = prepareHumanIntake(env('evaluate'), owner, {
       text: FIAT,
+      intakeSession: before.intakeSession,
       applySuggestedVehicle: true,
       reviewToken: before.reviewToken,
       vehicleSuggestionProof: 'caducada',
@@ -935,6 +945,7 @@ describe('intérprete semántico', () => {
     await expect(stale).rejects.toMatchObject({ code: 'rejected' });
     const otherOwner = prepareHumanIntake(env('evaluate'), { ...owner, userId: 'owner-2' }, {
       text: FIAT,
+      intakeSession: before.intakeSession,
       applySuggestedVehicle: true,
       reviewToken: before.reviewToken,
       vehicleSuggestionProof: proof,
@@ -948,6 +959,7 @@ describe('intérprete semántico', () => {
     ].join('\n');
     const otherText = prepareHumanIntake(env('evaluate'), owner, {
       text: renaultText,
+      intakeSession: before.intakeSession,
       applySuggestedVehicle: true,
       reviewToken: before.reviewToken,
       vehicleSuggestionProof: proof,

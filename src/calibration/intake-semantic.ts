@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { isCatalogPart, type IntakeDraft, type IntakeLine, type IntakeSeverity, type IntakeTreatment, type IntakeViability } from './intake-extract';
 import { classifyPaintColor, explicitFinishToken, explicitPaintSystem, type PaintSystem } from './paint-class';
 
@@ -253,6 +253,7 @@ export type SemanticReading = {
 
 const interpretationCache = new Map<string, { at: number; value: unknown }>();
 const INTERPRETATION_TTL_MS = 10 * 60 * 1000;
+export const VEHICLE_SUGGESTION_TTL_MS = 10 * 60 * 1000;
 
 export function semanticCacheKey(input: { actorId: string; text: string; reviewToken: string }): string {
   return createHash('sha256').update([
@@ -280,6 +281,7 @@ export function rememberSemanticInterpretation(key: string, value: unknown, now 
 
 export function clearSemanticInterpretationCache(): void {
   interpretationCache.clear();
+  clearVehicleSuggestionSessions();
 }
 
 export function semanticModelInput(text: string): string {
@@ -476,14 +478,14 @@ export function semanticReadingPromotable(reading: SemanticReading, baseline?: I
     if (prior != null && prior !== '' && reading.vehicle[field] !== prior) return false;
   }
   if (compareIntakeReadings(baseline, reading).treatmentDifferences > 0) return false;
-  if (baseline.totalMxn != null && reading.declaredTotal != null && baseline.totalMxn !== reading.declaredTotal) return false;
+  if (baseline.totalMxn != null && baseline.totalMxn !== (reading.declaredTotal ?? sum)) return false;
   const covered = new Map<string, number>();
   for (const line of reading.lines) {
-    const key = `${fold(line.part)}|${line.priceMxn}`;
+    const key = JSON.stringify([fold(line.part), line.treatment, line.charge, line.priceMxn]);
     covered.set(key, (covered.get(key) ?? 0) + 1);
   }
   for (const line of baseline.lines) {
-    const key = `${fold(line.part)}|${line.priceMxn}`;
+    const key = JSON.stringify([fold(line.part), line.treatment, line.charge, line.priceMxn]);
     const left = covered.get(key) ?? 0;
     if (left < 1) return false;
     covered.set(key, left - 1);
@@ -514,20 +516,126 @@ export function suggestVehicleFields(baseline: IntakeDraft, reading: SemanticRea
   return { ...fill, provenance: 'human_declaration', contradictions, proof: '' };
 }
 
+export function issuedAtOfVehicleSuggestion(proof: string): number | null {
+  const match = /^v1\.(\d+)\.[0-9a-f]{64}$/.exec(proof);
+  if (!match) return null;
+  const issuedAt = Number(match[1]);
+  return Number.isSafeInteger(issuedAt) ? issuedAt : null;
+}
+
 export function bindVehicleSuggestion(
   suggestion: VehicleFieldSuggestion,
-  input: { actorId: string; text: string; reviewToken: string },
+  input: { actorId: string; text: string; reviewToken: string; sessionId: string; issuedAt: number },
 ): VehicleFieldSuggestion {
+  const digest = createHash('sha256').update([
+    input.actorId,
+    input.sessionId,
+    input.text,
+    input.reviewToken,
+    suggestion.make ?? '',
+    suggestion.model ?? '',
+    suggestion.year == null ? '' : String(suggestion.year),
+    String(input.issuedAt),
+  ].join('\n')).digest('hex');
+  return { ...suggestion, proof: `v1.${input.issuedAt}.${digest}` };
+}
+
+/**
+ * Sesiones de sugerencia de un solo proceso. Otra instancia no las ve: la
+ * confirmación en un proceso distinto se rechaza. No hay almacén compartido.
+ * Reiniciar el proceso vacía el mapa. Si la respuesta de una confirmación se
+ * pierde, la prueba queda consumida y hay que preparar de nuevo. Un reintento
+ * con la misma prueba se rechaza. Validar mal no consume; un fallo posterior
+ * al consumo tampoco devuelve la sesión.
+ */
+export const VEHICLE_SESSION_LIMIT = 1024;
+
+type IssuedVehicleSession = {
+  sessionId: string;
+  actorId: string;
+  text: string;
+  reviewToken: string;
+  make: string | null;
+  model: string | null;
+  year: number | null;
+  proof: string;
+  issuedAt: number;
+  consumed: boolean;
+};
+
+const vehicleSessions = new Map<string, IssuedVehicleSession>();
+
+export function clearVehicleSuggestionSessions(): void {
+  vehicleSessions.clear();
+}
+
+export function vehicleSuggestionSessionCount(): number {
+  return vehicleSessions.size;
+}
+
+function purgeExpiredVehicleSessions(now: number): void {
+  for (const [key, entry] of vehicleSessions) {
+    if (now < entry.issuedAt || now - entry.issuedAt > VEHICLE_SUGGESTION_TTL_MS) vehicleSessions.delete(key);
+  }
+}
+
+export function issueVehicleSuggestionSession(
+  suggestion: VehicleFieldSuggestion,
+  input: { actorId: string; text: string; reviewToken: string; now?: number },
+): { sessionId: string; suggestion: VehicleFieldSuggestion } | null {
+  const now = input.now ?? Date.now();
+  purgeExpiredVehicleSessions(now);
+  if (vehicleSessions.size >= VEHICLE_SESSION_LIMIT) return null;
+  const sessionId = randomBytes(32).toString('base64url');
+  const bound = bindVehicleSuggestion(suggestion, {
+    actorId: input.actorId,
+    sessionId,
+    issuedAt: now,
+    text: input.text,
+    reviewToken: input.reviewToken,
+  });
+  vehicleSessions.set(sessionId, {
+    sessionId,
+    actorId: input.actorId,
+    text: input.text,
+    reviewToken: input.reviewToken,
+    make: bound.make,
+    model: bound.model,
+    year: bound.year,
+    proof: bound.proof,
+    issuedAt: now,
+    consumed: false,
+  });
+  return { sessionId, suggestion: bound };
+}
+
+export function claimVehicleSuggestionSession(input: {
+  actorId: string;
+  sessionId: string;
+  text: string;
+  reviewToken: string;
+  proof: string;
+  now?: number;
+}): VehicleFieldSuggestion | null {
+  const now = input.now ?? Date.now();
+  purgeExpiredVehicleSessions(now);
+  const entry = vehicleSessions.get(input.sessionId);
+  if (!entry || entry.consumed) return null;
+  const issuedAt = issuedAtOfVehicleSuggestion(input.proof);
+  const matches = entry.proof === input.proof
+    && issuedAt === entry.issuedAt
+    && entry.actorId === input.actorId
+    && entry.text === input.text
+    && entry.reviewToken === input.reviewToken;
+  if (!matches) return null;
+  entry.consumed = true;
   return {
-    ...suggestion,
-    proof: createHash('sha256').update([
-      input.actorId,
-      input.text,
-      input.reviewToken,
-      suggestion.make ?? '',
-      suggestion.model ?? '',
-      suggestion.year == null ? '' : String(suggestion.year),
-    ].join('\n')).digest('hex'),
+    make: entry.make,
+    model: entry.model,
+    year: entry.year,
+    provenance: 'human_declaration',
+    contradictions: [],
+    proof: entry.proof,
   };
 }
 
@@ -561,7 +669,7 @@ export function applySemanticReading(base: IntakeDraft, reading: SemanticReading
   return {
     ...base,
     channel,
-    vehicle: reading.vehicle,
+    vehicle: { ...reading.vehicle, variant: base.vehicle.variant ?? reading.vehicle.variant },
     colors: {
       ...base.colors,
       exterior: reading.colors.exterior ?? base.colors.exterior,
@@ -897,7 +1005,7 @@ function missingAmounts(wanted: number[], present: number[]): number {
 function amountAppears(source: string, amount: unknown): boolean {
   if (typeof amount !== 'number' || !Number.isInteger(amount)) return false;
   const grouped = amount.toLocaleString('en-US');
-  const pattern = new RegExp(`(?:\\$\\s*${grouped}|\\$\\s*${amount}|\\b${amount}\\s*mxn\\b)(?:\\.00)?`, 'i');
+  const pattern = new RegExp(`(?:\\$\\s*${grouped}|\\$\\s*${amount}|\\b${amount}\\s*mxn\\b)(?:\\.00)?(?!\\d|,\\d|\\.\\d)`, 'i');
   return pattern.test(source);
 }
 

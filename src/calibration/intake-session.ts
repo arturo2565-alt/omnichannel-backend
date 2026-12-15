@@ -38,7 +38,6 @@ import { openInternalDamageFiles } from './internal-damage-review.module';
 import { openColorFiles } from './color-review.module';
 import { classifyPaintColor, type BaseColor, type PaintSystem } from './paint-class';
 import {
-  applySemanticReading,
   compareIntakeReadings,
   assistedSemanticReading,
   interpretSemanticProposal,
@@ -47,7 +46,8 @@ import {
   semanticCacheKey,
   semanticModeOf,
   applySuggestedVehicle,
-  bindVehicleSuggestion,
+  claimVehicleSuggestionSession,
+  issueVehicleSuggestionSession,
   semanticReadingPromotable,
   semanticUsage,
   suggestVehicleFields,
@@ -124,6 +124,7 @@ export type IntakePreview = {
   pendingNote?: string;
   timings: IntakeTimings;
   externalCalls: IntakeCalls;
+  intakeSession?: string;
 };
 
 export type IntakeBody = {
@@ -134,6 +135,8 @@ export type IntakeBody = {
   intakeReviewed?: unknown;
   applySuggestedVehicle?: unknown;
   vehicleSuggestionProof?: unknown;
+  vehicleSuggestionReviewToken?: unknown;
+  intakeSession?: unknown;
   internalDamage?: unknown;
   paintClass?: unknown;
   origin?: unknown;
@@ -149,6 +152,7 @@ export type PreparedIntake = {
   semantic: SemanticView | null;
   calls: IntakeCalls;
   timings: Pick<IntakeTimings, 'extractMs' | 'validateMs' | 'privacyMs' | 'modelMs' | 'shaMs' | 'reusedPhotos'>;
+  intakeSession?: string;
 };
 
 export class IntakeAccessError extends Error {
@@ -317,10 +321,14 @@ export async function composeIntake(
   const extractMs = Date.now() - extractStarted;
   let suggestion: ModelSuggestion | null = null;
   let semantic: SemanticView | null = null;
+  let intakeSession: string | undefined;
   let model = 0;
   let modelMs = 0;
   const semanticMode = semanticModeOf(env);
   const baseline = draft;
+  if (body.applySuggestedVehicle === true && (!semanticMode || !deps.model || draft.gaps.includes('dato_personal'))) {
+    throw new IntakeAccessError('rejected');
+  }
   if (semanticMode && deps.model && !draft.gaps.includes('dato_personal')) {
     const startedModel = Date.now();
     const cacheKey = deps.actorId
@@ -338,36 +346,52 @@ export async function composeIntake(
       const comparison = reading.accepted ? compareIntakeReadings(baseline, reading) : null;
       let vehicleSuggestion = suggestVehicleFields(baseline, reading);
       const baselineToken = reviewTokenOf(baseline, shas);
-      if (vehicleSuggestion && deps.actorId) {
-        vehicleSuggestion = bindVehicleSuggestion(vehicleSuggestion, {
+      const applying = body.applySuggestedVehicle === true;
+      const presentedSession = typeof body.intakeSession === 'string' ? body.intakeSession.trim() : '';
+      const presentedProof = typeof body.vehicleSuggestionProof === 'string' ? body.vehicleSuggestionProof : '';
+      if (applying) {
+        const original = body.vehicleSuggestionReviewToken ?? body.reviewToken;
+        const offered = typeof original === 'string' ? original : '';
+        if (!deps.actorId || offered !== baselineToken) throw new IntakeAccessError('rejected');
+        const claimed = claimVehicleSuggestionSession({
           actorId: deps.actorId,
+          sessionId: presentedSession,
           text,
           reviewToken: baselineToken,
+          proof: presentedProof,
         });
-      }
-      if (body.applySuggestedVehicle === true) {
-        const proof = typeof body.vehicleSuggestionProof === 'string' ? body.vehicleSuggestionProof : '';
-        const offered = typeof body.reviewToken === 'string' ? body.reviewToken : '';
-        const fills = vehicleSuggestion != null
-          && (vehicleSuggestion.make != null || vehicleSuggestion.model != null || vehicleSuggestion.year != null);
-        if (!fills || !vehicleSuggestion?.proof || offered !== baselineToken || proof !== vehicleSuggestion.proof) {
-          throw new IntakeAccessError('rejected');
-        }
-        draft = applySuggestedVehicle(draft, vehicleSuggestion);
+        const fills = claimed != null && (claimed.make != null || claimed.model != null || claimed.year != null);
+        if (!fills || !claimed) throw new IntakeAccessError('rejected');
+        draft = applySuggestedVehicle(draft, claimed);
         vehicleSuggestion = suggestVehicleFields(draft, reading);
-        if (vehicleSuggestion && deps.actorId) {
-          vehicleSuggestion = bindVehicleSuggestion(vehicleSuggestion, {
+        if (vehicleSuggestion) {
+          const issued = issueVehicleSuggestionSession(vehicleSuggestion, {
             actorId: deps.actorId,
             text,
             reviewToken: reviewTokenOf(draft, shas),
           });
+          if (!issued) throw new IntakeAccessError('rejected');
+          vehicleSuggestion = issued.suggestion;
+          intakeSession = issued.sessionId;
         }
+      } else if (vehicleSuggestion && deps.actorId && reading.accepted && !(semanticMode === 'primary' && semanticReadingPromotable(reading, baseline))) {
+        const issued = issueVehicleSuggestionSession(vehicleSuggestion, {
+          actorId: deps.actorId,
+          text,
+          reviewToken: baselineToken,
+        });
+        if (!issued) throw new IntakeAccessError('rejected');
+        vehicleSuggestion = issued.suggestion;
+        intakeSession = issued.sessionId;
       }
       if (!reading.accepted) {
         semantic = semanticView('recovered', false, latencyMs, usage, reading, null, Boolean(cached), null);
-      } else if (semanticMode === 'primary' && semanticReadingPromotable(reading, baseline)) {
-        draft = applySemanticReading(draft, reading, images.length);
-        semantic = semanticView('primary', true, latencyMs, usage, reading, comparison, Boolean(cached), null);
+      } else if (semanticMode === 'primary' && !applying && semanticReadingPromotable(reading, baseline)) {
+        const identity = suggestVehicleFields(baseline, reading);
+        const canFill = identity != null && (identity.make != null || identity.model != null || identity.year != null);
+        if (canFill && identity) draft = applySuggestedVehicle(draft, identity);
+        semantic = semanticView('primary', false, latencyMs, usage, reading, comparison, Boolean(cached), null);
+        semantic.notes = ['Se conservaron las partidas, la variante, los tratamientos y el total.', ...semantic.notes];
       } else if (semanticMode === 'primary') {
         semantic = semanticView('primary', false, latencyMs, usage, reading, comparison, Boolean(cached), vehicleSuggestion);
         semantic.notes = [SEMANTIC_WITHHELD_NOTE, ...semantic.notes];
@@ -376,6 +400,7 @@ export async function composeIntake(
       }
     } catch (err) {
       if (err instanceof IntakeAccessError) throw err;
+      if (body.applySuggestedVehicle === true) throw new IntakeAccessError('rejected');
       modelMs = Date.now() - startedModel;
       semantic = {
         mode: 'recovered',
@@ -413,6 +438,7 @@ export async function composeIntake(
     semantic,
     calls: { github: 0, cloudinary: 0, model },
     timings: { extractMs, validateMs, privacyMs, modelMs, shaMs: photos.shaMs, reusedPhotos: photos.reusedPhotos },
+    intakeSession,
   };
 }
 
@@ -1235,6 +1261,7 @@ function previewOf(
     pendingNote: extra.pendingNote,
     timings: extra.timings,
     externalCalls: extra.calls,
+    intakeSession: prepared.intakeSession,
   };
 }
 
