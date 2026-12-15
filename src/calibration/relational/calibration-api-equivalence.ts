@@ -15,6 +15,7 @@ import {
   type QueryList,
 } from '../calibration-query';
 import { evidencePublicIdAllowed } from '../evidence-cloudinary';
+import { evidenceByteTarget, evidenceReviewMatches } from '../evidence-link';
 import { colorSubjectPath } from '../color-annotation';
 import { internalDamageSubjectPath } from '../internal-damage';
 import { paintScopeSubjectPath } from '../paint-scope-annotation';
@@ -876,7 +877,9 @@ export function filesOfHumanSnapshot(snapshot: HumanReadSnapshot): Record<string
     ?? JSON.stringify(opportunityIndex(snapshot.documents, 'cq'));
   if (snapshot.sources) {
     for (const [path, body] of Object.entries(snapshot.sources)) {
-      if (EVIDENCE_ARCHIVE_PATH.test(path)) files[path] = body;
+      if (files[path] == null && (EVIDENCE_ARCHIVE_PATH.test(path) || catalogEvidenceReadPath(path))) {
+        files[path] = body;
+      }
     }
   }
   if (snapshot.sources?.['data/evidence/index.json']) {
@@ -1389,12 +1392,255 @@ export async function applyHumanReadProjection(
 }
 
 async function applyReadProjectionSchema(db: SqlRunner): Promise<void> {
-  const sql = readFileSync(join(__dirname, '004_calibration_read_projection.sql'), 'utf8');
+  await applySqlFile(db, '004_calibration_read_projection.sql');
+}
+
+async function applySqlFile(db: SqlRunner, file: string): Promise<void> {
+  const sql = readFileSync(join(__dirname, file), 'utf8');
   for (const statement of sql.split(';')) {
     const command = statement.trim();
     if (!command || !/\b(ALTER|CREATE)\b/i.test(command)) continue;
     await db.query(command);
   }
+}
+
+export const CATALOG_EVIDENCE_SUBJECTS = ['CQ-900001', 'CQ-900024'] as const;
+
+const CATALOG_EVIDENCE_LABELS: Record<(typeof CATALOG_EVIDENCE_SUBJECTS)[number], string> = {
+  'CQ-900001': 'cal-023',
+  'CQ-900024': 'cal-024b',
+};
+
+export function catalogEvidenceReadPath(path: string): boolean {
+  return /^data\/commercial\/quotes\/CQ-9000(01|24)\.json$/.test(path)
+    || /^data\/evidence\/commercial\/CQ-9000(01|24)\/(?:index\.json|manifests\/EV-\d{6}\.json|reviews\/RV-\d{6}\.json)$/.test(path);
+}
+
+export function catalogEvidenceProjectionIsOpen(env: NodeJS.ProcessEnv): boolean {
+  const value = (name: string) => String(env[name] ?? '').trim().toLowerCase();
+  const read = value('CALIBRATION_READ_STORE');
+  const write = value('CALIBRATION_WRITE_STORE');
+  return value('PEGAZUZ_ENV') === 'staging'
+    && value('DB_SYNCHRONIZE') === 'false'
+    && value('CALIBRATION_PG_WRITE') !== 'yes'
+    && value('CALIBRATION_DUAL_WRITE') !== 'yes'
+    && value('CALIBRATION_PG_HUMAN_COPY') !== 'yes'
+    && value('CALIBRATION_HUMAN_COPY_CONFIRMED') !== 'github-readonly'
+    && (read === 'shadow' || read === 'github' || read === '')
+    && (write === 'github' || write === '')
+    && value('RAILWAY_ENVIRONMENT_NAME') !== 'production'
+    && value('RAILWAY_SERVICE_NAME') === 'pegazuz-backend-staging';
+}
+
+export type CatalogEvidencePlan = {
+  files: Record<string, string>;
+  blocked: Array<{ subjectId: string; evidenceId: string | null; reason: 'missing' | 'contradiction' | 'not_catalog' }>;
+  verified: number;
+};
+
+export async function prepareCatalogEvidenceProjection(source: ReadOnlyArchive): Promise<CatalogEvidencePlan> {
+  const files: Record<string, string> = {};
+  const blocked: CatalogEvidencePlan['blocked'] = [];
+  let verified = 0;
+  for (const subjectId of CATALOG_EVIDENCE_SUBJECTS) {
+    const quoteText = await source.read(`data/commercial/quotes/${subjectId}.json`);
+    const quote = quoteText ? objectOf(JSON.parse(quoteText)) : null;
+    const lines = Array.isArray(quote?.lines) ? quote.lines.length : 0;
+    const lineItems = Array.isArray(quote?.line_items) ? quote.line_items.length : 0;
+    if (!quote) {
+      blocked.push({ subjectId, evidenceId: null, reason: 'missing' });
+      continue;
+    }
+    if (quote.synthetic !== CATALOG_EVIDENCE_LABELS[subjectId] || quote.quote_id !== subjectId || lines > 0 || lineItems > 0) {
+      blocked.push({ subjectId, evidenceId: null, reason: 'not_catalog' });
+      continue;
+    }
+    const indexText = await source.read(`data/evidence/commercial/${subjectId}/index.json`);
+    const index = indexText ? objectOf(JSON.parse(indexText)) : null;
+    const items = Array.isArray(index?.items) ? index.items : null;
+    if (!index || index.subject_id !== subjectId || !items) {
+      blocked.push({ subjectId, evidenceId: null, reason: 'missing' });
+      continue;
+    }
+    const quotePath = `data/commercial/quotes/${subjectId}.json`;
+    const indexPath = `data/evidence/commercial/${subjectId}/index.json`;
+    files[quotePath] = quoteText as string;
+    files[indexPath] = indexText as string;
+    for (const entry of items) {
+      const item = objectOf(entry);
+      const evidenceId = typeof item?.evidence_id === 'string' ? item.evidence_id : null;
+      if (!item || item.state !== 'verified' || !evidenceId) continue;
+      const manifestPath = `data/evidence/commercial/${subjectId}/manifests/${evidenceId}.json`;
+      const manifestText = await source.read(manifestPath);
+      const target = manifestText ? evidenceByteTarget(manifestText, subjectId, evidenceId) : null;
+      const reviewPath = target ? `data/evidence/commercial/${subjectId}/reviews/${target.reviewId}.json` : '';
+      const reviewText = reviewPath ? await source.read(reviewPath) : null;
+      const reviewOk = Boolean(target && reviewText && evidenceReviewMatches(
+        reviewText,
+        subjectId,
+        target.reviewId,
+        target.sha256,
+        evidenceId,
+        target.actorKey,
+        target.receivedSha256,
+      ));
+      if (!manifestText || !target || !reviewText || !reviewOk || !catalogEvidenceReadPath(manifestPath) || !catalogEvidenceReadPath(reviewPath)) {
+        blocked.push({ subjectId, evidenceId, reason: manifestText && target && reviewText ? 'contradiction' : 'missing' });
+        continue;
+      }
+      files[manifestPath] = manifestText;
+      files[reviewPath] = reviewText;
+      verified += 1;
+    }
+  }
+  return { files, blocked, verified };
+}
+
+export async function writeCatalogEvidenceProjection(
+  db: SqlRunner,
+  plan: CatalogEvidencePlan,
+): Promise<{ stored: number; reused: number; blocked: number }> {
+  const constraint = await db.query<Array<{ def: string }>>(
+    `SELECT pg_get_constraintdef(oid) AS def
+       FROM pg_constraint
+      WHERE conrelid = 'calibration.read_source'::regclass AND contype = 'c'`,
+  );
+  const ready = constraint.some((row) => String(row.def ?? '').includes('CQ-9000(01|24)'));
+  if (!ready) await applySqlFile(db, '005_calibration_catalog_evidence.sql');
+  let stored = 0;
+  let reused = 0;
+  let blocked = plan.blocked.length;
+  for (const [path, body] of Object.entries(plan.files)) {
+    if (!catalogEvidenceReadPath(path) || body.length < 2 || body.length > 262_144) {
+      blocked += 1;
+      continue;
+    }
+    const existing = await db.query<Array<{ body: string }>>(
+      `SELECT body FROM calibration.read_source WHERE path = $1`,
+      [path],
+    );
+    if (existing.length === 0) {
+      await db.query(
+        `INSERT INTO calibration.read_source (path, body) VALUES ($1, $2)`,
+        [path, body],
+      );
+      stored += 1;
+      continue;
+    }
+    if (existing[0].body === body) {
+      reused += 1;
+      continue;
+    }
+    blocked += 1;
+  }
+  return { stored, reused, blocked };
+}
+
+export async function applyCatalogEvidenceProjection(
+  env: NodeJS.ProcessEnv,
+  source: ReadOnlyArchive,
+  db: SqlRunner,
+  githubRevision: string,
+): Promise<{
+  reader: 'github';
+  writer: 'github';
+  githubWrites: 0;
+  stored: number;
+  reused: number;
+  blocked: number;
+  verified: number;
+}> {
+  if (!catalogEvidenceProjectionIsOpen(env)) {
+    throw new Error('calibration relational: la evidencia de catálogo no está autorizada.');
+  }
+  const stores = resolveCalibrationStores(env);
+  if (stores.write !== 'github' || (stores.read !== 'shadow' && stores.read !== 'github')) {
+    throw new Error('calibration relational: la evidencia de catálogo conserva la lectura en sombra y la escritura en GitHub.');
+  }
+  const before = await projectHumanCorpus(db);
+  const inventory = await loadHumanInventory(db);
+  const guard = await humanCorpusGuard(db);
+  const cutMatches = githubRevision === before.storedRevision
+    && githubRevision === STAGING_HUMAN_REVISION
+    && before.fingerprint === STAGING_HUMAN_FINGERPRINT
+    && before.syntheticBand === 0
+    && inventory.lines === HUMAN_CORPUS_CONTRACT.lines
+    && inventory.photographs === HUMAN_CORPUS_CONTRACT.photographs
+    && inventory.duplicateLines === 0
+    && inventory.proposed === HUMAN_CORPUS_CONTRACT.proposed
+    && inventory.pending === HUMAN_CORPUS_CONTRACT.pending
+    && inventory.recorded === HUMAN_CORPUS_CONTRACT.recorded
+    && guard.annotations === HUMAN_CORPUS_CONTRACT.proposed + HUMAN_CORPUS_CONTRACT.pending + HUMAN_CORPUS_CONTRACT.recorded
+    && guard.synthetics === 1000
+    && guard.catalogSubjects === 0;
+  if (!cutMatches) {
+    throw new Error('calibration relational: la evidencia de catálogo se detiene porque el corte humano cambió.');
+  }
+  const plan = await prepareCatalogEvidenceProjection(source);
+  await db.query('BEGIN');
+  try {
+    const written = await writeCatalogEvidenceProjection(db, plan);
+    const after = await projectHumanCorpus(db);
+    const afterGuard = await humanCorpusGuard(db);
+    if (
+      after.fingerprint !== before.fingerprint
+      || afterGuard.annotations !== guard.annotations
+      || afterGuard.synthetics !== guard.synthetics
+      || afterGuard.catalogSubjects !== 0
+      || afterGuard.lines !== guard.lines
+    ) {
+      throw new Error('calibration relational: la evidencia de catálogo no puede cambiar los expedientes humanos.');
+    }
+    await db.query('COMMIT');
+    return {
+      reader: 'github',
+      writer: 'github',
+      githubWrites: 0,
+      stored: written.stored,
+      reused: written.reused,
+      blocked: written.blocked,
+      verified: plan.verified,
+    };
+  } catch (err) {
+    await db.query('ROLLBACK');
+    throw err;
+  }
+}
+
+async function humanCorpusGuard(db: SqlRunner): Promise<{
+  annotations: number;
+  synthetics: number;
+  catalogSubjects: number;
+  lines: number;
+}> {
+  const annotations = await db.query<Array<{ n: number }>>(
+    `SELECT count(*)::int AS n
+       FROM calibration.annotation a
+       JOIN calibration.source_document d ON d.subject_id = a.subject_id
+      WHERE d.record_class = 'human_verified'`,
+  );
+  const synthetics = await db.query<Array<{ n: number }>>(
+    `SELECT count(*)::int AS n
+       FROM calibration.source_document
+      WHERE record_class <> 'human_verified'`,
+  );
+  const catalogSubjects = await db.query<Array<{ n: number }>>(
+    `SELECT count(*)::int AS n
+       FROM calibration.source_document
+      WHERE subject_id IN ('CQ-900001', 'CQ-900024')`,
+  );
+  const lines = await db.query<Array<{ n: number }>>(
+    `SELECT count(*)::int AS n
+       FROM calibration.line_item l
+       JOIN calibration.source_document d ON d.subject_id = l.subject_id
+      WHERE d.record_class = 'human_verified'`,
+  );
+  return {
+    annotations: Number(annotations[0]?.n ?? 0),
+    synthetics: Number(synthetics[0]?.n ?? 0),
+    catalogSubjects: Number(catalogSubjects[0]?.n ?? 0),
+    lines: Number(lines[0]?.n ?? 0),
+  };
 }
 
 function photographRow(row: {

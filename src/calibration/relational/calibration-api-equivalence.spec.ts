@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { CalibrationQueryError, readCalibrationPhoto, type CalibrationArchive } from '../calibration-query';
+import { CalibrationQueryError, readCalibrationEvidence, readCalibrationPhoto, type CalibrationArchive } from '../calibration-query';
 import { calibrationQueryAccess } from '../calibration-access';
 import { fetchPrivatePhoto } from '../calibration-query-source';
 import { measureCalibrationRead, notePhotoSign, notePostgresConnect } from '../calibration-read-meter';
@@ -11,8 +11,11 @@ import {
   classifyHumanFreshness,
   annotationStateCounts,
   applyHumanReadProjection,
+  applyCatalogEvidenceProjection,
   archiveFromHumanSnapshot,
   captureCentroResponse,
+  catalogEvidenceProjectionIsOpen,
+  catalogEvidenceReadPath,
   certifyHumanCoverage,
   certifyHumanEquivalence,
   evaluatePostgresCoverage,
@@ -23,6 +26,7 @@ import {
   inventoryMatchesHumanCorpus,
   photographLocator,
   planIncrementalSync,
+  prepareCatalogEvidenceProjection,
   planPostgresReadPilot,
   postgresReadPilotIsOpen,
   relationalPhotoLocatorAllowed,
@@ -32,6 +36,7 @@ import {
   rollbackCalibrationRead,
   summaryPendingCases,
   summaryPhotoCount,
+  writeCatalogEvidenceProjection,
   writeHumanReadProjection,
   type HumanInventory,
   type HumanReadSnapshot,
@@ -1112,5 +1117,175 @@ describe('fotografías del lector PostgreSQL', () => {
     expect(measured.span.postgresConnectMs).toBe(4);
     expect(measured.span.photoSignMs).toBe(2);
     expect(JSON.stringify(measured.span)).not.toContain('cloudinary');
+  });
+});
+
+describe('evidencia sintética del catálogo', () => {
+  const subjectId = 'CQ-900001';
+  const evidenceId = 'EV-000001';
+  const reviewId = 'RV-000001';
+  const image = Buffer.from('catalog-image');
+  const contentSha = createHash('sha256').update(image).digest('hex');
+  const receivedSha = createHash('sha256').update(Buffer.from('received-image')).digest('hex');
+  const publicId = `pegazuz_calibration_evidence/${subjectId}/${evidenceId}/${contentSha.slice(0, 32)}`;
+  const manifest = {
+    schema_version: '1.0.0',
+    evidence_id: evidenceId,
+    subject_kind: 'commercial_quote',
+    subject_id: subjectId,
+    storage_provider: 'cloudinary',
+    storage_status: 'verified',
+    provenance: 'anonymized_copy',
+    origin_provenance: 'received',
+    received_sha256: receivedSha,
+    content_sha256: contentSha,
+    human_review_id: reviewId,
+    reviewed_sha256: contentSha,
+    authorization: 'authenticated_owner',
+    actor_key: actor,
+    visible_identifiers_reviewed: true,
+    mime_type: 'image/png',
+    size_bytes: image.length,
+    asset_public_id: publicId,
+    asset_version: 4,
+    delivery_type: 'authenticated',
+  };
+  const review = {
+    schema_version: '1.0.0',
+    review_id: reviewId,
+    evidence_id: evidenceId,
+    subject_kind: 'commercial_quote',
+    subject_id: subjectId,
+    origin_provenance: 'received',
+    received_sha256: receivedSha,
+    reviewed_sha256: contentSha,
+    authorization: 'authenticated_owner',
+    actor_key: actor,
+    visible_identifiers_reviewed: true,
+  };
+  const quote = { quote_id: subjectId, synthetic: 'cal-023', prices: { probe: 1 } };
+  const index = {
+    subject_id: subjectId,
+    subject_kind: 'commercial_quote',
+    items: [{
+      evidence_id: evidenceId,
+      link_id: 'LN-000002',
+      state: 'verified',
+      received_sha256: receivedSha,
+      content_sha256: contentSha,
+      provenance: 'anonymized_copy',
+    }],
+    link_ids: ['LN-000002'],
+  };
+
+  function source(overrides: Record<string, string | null> = {}) {
+    const files: Record<string, string> = {
+      [`data/commercial/quotes/${subjectId}.json`]: JSON.stringify(quote),
+      [`data/evidence/commercial/${subjectId}/index.json`]: JSON.stringify(index),
+      [`data/evidence/commercial/${subjectId}/manifests/${evidenceId}.json`]: JSON.stringify(manifest),
+      [`data/evidence/commercial/${subjectId}/reviews/${reviewId}.json`]: JSON.stringify(review),
+      ...overrides,
+    };
+    return {
+      async read(path: string) {
+        return Object.prototype.hasOwnProperty.call(files, path) ? files[path] : null;
+      },
+    };
+  }
+
+  function memory() {
+    const rows = new Map<string, string>();
+    const writes: string[] = [];
+    let constraint = '';
+    return {
+      rows,
+      writes,
+      async query(sql: string, params?: readonly unknown[]) {
+        writes.push(sql);
+        if (/\b(UPDATE|DELETE)\b/i.test(sql) && !sql.includes('DROP CONSTRAINT')) {
+          throw new Error(`escritura no prevista: ${sql.slice(0, 40)}`);
+        }
+        if (sql.includes('pg_get_constraintdef')) {
+          return constraint ? [{ def: constraint }] : [];
+        }
+        if (sql.includes('ADD CONSTRAINT read_source_path_check')) {
+          constraint = "CHECK (path ~ 'CQ-9000(01|24)')";
+        }
+        if (sql.includes('SELECT body FROM calibration.read_source')) {
+          const body = rows.get(String(params?.[0]));
+          return body === undefined ? [] : [{ body }];
+        }
+        if (sql.includes('INSERT INTO calibration.read_source')) {
+          rows.set(String(params?.[0]), String(params?.[1]));
+          return [];
+        }
+        return [];
+      },
+    };
+  }
+
+  it('copia el texto existente y una segunda pasada no escribe', async () => {
+    const plan = await prepareCatalogEvidenceProjection(source());
+    expect(plan.verified).toBe(1);
+    expect(plan.blocked).toEqual([{ subjectId: 'CQ-900024', evidenceId: null, reason: 'missing' }]);
+    expect(plan.files[`data/commercial/quotes/${subjectId}.json`]).toContain('"synthetic":"cal-023"');
+    expect(catalogEvidenceReadPath(`data/commercial/quotes/${subjectId}.json`)).toBe(true);
+    const db = memory();
+    const first = await writeCatalogEvidenceProjection(db, plan);
+    const mark = db.writes.length;
+    const second = await writeCatalogEvidenceProjection(db, plan);
+    expect(first.stored).toBe(4);
+    expect(second).toMatchObject({ stored: 0, reused: 4 });
+    expect(db.writes.slice(mark).some((sql) => /ALTER|INSERT|UPDATE|DELETE/i.test(sql))).toBe(false);
+    expect(db.writes.some((sql) => sql.includes('INSERT INTO calibration.line_item'))).toBe(false);
+    expect(db.writes.some((sql) => sql.includes('calibration.source_document'))).toBe(false);
+  });
+
+  it('bloquea un manifiesto distinto y no lo reemplaza', async () => {
+    const plan = await prepareCatalogEvidenceProjection(source());
+    const db = memory();
+    const path = `data/evidence/commercial/${subjectId}/manifests/${evidenceId}.json`;
+    db.rows.set(path, '{"contradiction":true}');
+    const written = await writeCatalogEvidenceProjection(db, plan);
+    expect(written.blocked).toBeGreaterThan(0);
+    expect(db.rows.get(path)).toBe('{"contradiction":true}');
+    const humanQuote = { ...quote, synthetic: false, line_items: [{ line_id: 'L1', price_mxn: 10 }] };
+    const rejected = await prepareCatalogEvidenceProjection(source({
+      [`data/commercial/quotes/${subjectId}.json`]: JSON.stringify(humanQuote),
+    }));
+    expect(rejected.files).toEqual({});
+    expect(rejected.blocked).toContainEqual({ subjectId, evidenceId: null, reason: 'not_catalog' });
+  });
+
+  it('entrega la evidencia por el adaptador sin publicar la URL', async () => {
+    const plan = await prepareCatalogEvidenceProjection(source());
+    const snapshot = {
+      documents: [],
+      annotations: [],
+      photographs: [],
+      evidence: null,
+      sources: plan.files,
+    };
+    const postgres = archiveFromHumanSnapshot(snapshot, (locator) => fetchPrivatePhoto(
+      locator,
+      async () => new Response(image, { status: 200 }),
+      () => `https://res.cloudinary.com/example/image/authenticated/s--short--/v${locator.version}/${locator.publicId}.png`,
+    ));
+    const delivered = await readCalibrationEvidence(postgres, subjectId, evidenceId);
+    expect(delivered.mime).toBe('image/png');
+    expect(createHash('sha256').update(delivered.bytes).digest('hex')).toBe(contentSha);
+    expect(delivered.bytes.length).toBe(image.length);
+    expect(JSON.stringify({ bytes: delivered.bytes.length })).not.toContain('cloudinary');
+    expect(catalogEvidenceProjectionIsOpen({})).toBe(false);
+    await expect(applyCatalogEvidenceProjection({
+      PEGAZUZ_ENV: 'staging',
+      DB_SYNCHRONIZE: 'false',
+      CALIBRATION_READ_STORE: 'shadow',
+      CALIBRATION_WRITE_STORE: 'github',
+      RAILWAY_SERVICE_NAME: 'pegazuz-backend-staging',
+      RAILWAY_ENVIRONMENT_NAME: 'staging',
+    }, source(), {
+      async query() { return [{ subject_id: 'AF-000001', channel: 'af', corpus: 'human', document_sha256: sha, n: 1, github_revision: 'ab'.repeat(20) }]; },
+    }, STAGING_HUMAN_REVISION)).rejects.toThrow(/corte humano/);
   });
 });
