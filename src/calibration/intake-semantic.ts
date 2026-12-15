@@ -215,6 +215,22 @@ export type SemanticView = {
   notes: string[];
   comparison: SemanticComparison | null;
   assisted: SemanticAssisted | null;
+  vehicleSuggestion: VehicleFieldSuggestion | null;
+};
+
+export type VehicleFieldContradiction = {
+  field: 'make' | 'model' | 'year';
+  draft: string | number;
+  proposed: string | number;
+};
+
+export type VehicleFieldSuggestion = {
+  make: string | null;
+  model: string | null;
+  year: number | null;
+  provenance: 'human_declaration';
+  contradictions: VehicleFieldContradiction[];
+  proof: string;
 };
 
 export type SemanticReading = {
@@ -337,7 +353,7 @@ export function interpretSemanticProposal(value: unknown, source: string): Seman
     if (message) ambiguities.push(message);
   }
 
-  const money = moneyReport(source);
+  const money = auditQuoteMoney(source);
   if (money.cents) {
     gaps.push('precio_no_entero');
     notes.push('Hay un importe con centavos. El contrato solo admite pesos enteros.');
@@ -360,9 +376,14 @@ export function interpretSemanticProposal(value: unknown, source: string): Seman
     notes.push('Una partida trae un importe que no está en la cotización.');
   }
   const sum = lines.reduce((total, line) => total + line.priceMxn, 0);
-  if (money.declared != null && !money.conflict && !money.cents && omitted === 0 && extra === 0 && sum !== money.declared) {
+  const discount = money.discounts.reduce((total, amount) => total + amount, 0);
+  const comparable = discount > 0 ? [sum, sum - discount] : [sum];
+  if (money.declared != null && !money.conflict && !money.cents && omitted === 0 && extra === 0 && !comparable.includes(money.declared)) {
     gaps.push('total_distinto');
     notes.push(`El total declarado es $${money.declared.toLocaleString('es-MX')} y la suma de las partidas es $${sum.toLocaleString('es-MX')}.`);
+  }
+  if (money.discounts.length > 0 && omitted === 0 && extra === 0 && !money.conflict && !money.cents) {
+    notes.push('Hay un descuento declarado. No se convirtió en una partida.');
   }
   const grouped = lines.filter((line) => inheritedTreatment(line)).length;
   return {
@@ -405,11 +426,10 @@ export function assistedSemanticReading(reading: SemanticReading): SemanticAssis
 }
 
 export function compareIntakeReadings(deterministic: IntakeDraft, reading: SemanticReading): SemanticComparison {
-  const deterministicKeys = new Map(deterministic.lines.map((line) => [fold(line.part), line.treatment]));
+  const semanticKeys = new Set(reading.lines.map((line) => `${fold(line.part)}|${line.treatment}`));
   let treatmentDifferences = 0;
-  for (const line of reading.lines) {
-    const prior = deterministicKeys.get(fold(line.part));
-    if (prior && prior !== line.treatment) treatmentDifferences += 1;
+  for (const line of deterministic.lines) {
+    if (!semanticKeys.has(`${fold(line.part)}|${line.treatment}`)) treatmentDifferences += 1;
   }
   return {
     deterministicLines: deterministic.lines.length,
@@ -422,6 +442,28 @@ export function compareIntakeReadings(deterministic: IntakeDraft, reading: Seman
   };
 }
 
+export type SemanticReadingStanding = {
+  jsonValid: boolean;
+  evidenceBacked: boolean;
+  financiallyComplete: boolean;
+  readyToReplaceDraft: boolean;
+};
+
+export function semanticReadingStanding(reading: SemanticReading, baseline?: IntakeDraft): SemanticReadingStanding {
+  const jsonValid = reading.accepted;
+  const evidenceBacked = jsonValid && reading.unsupportedClaims === 0 && reading.linkDifferences === 0;
+  const financiallyComplete = evidenceBacked
+    && reading.complete
+    && reading.omittedAmounts === 0
+    && !reading.gaps.some((gap) => FINANCIAL_GAPS.has(gap));
+  return {
+    jsonValid,
+    evidenceBacked,
+    financiallyComplete,
+    readyToReplaceDraft: financiallyComplete && semanticReadingPromotable(reading, baseline),
+  };
+}
+
 export function semanticReadingPromotable(reading: SemanticReading, baseline?: IntakeDraft): boolean {
   if (!reading.accepted || !reading.complete) return false;
   if (reading.omittedAmounts !== 0 || reading.unsupportedClaims !== 0 || reading.linkDifferences !== 0) return false;
@@ -429,6 +471,10 @@ export function semanticReadingPromotable(reading: SemanticReading, baseline?: I
   const sum = reading.lines.reduce((total, line) => total + line.priceMxn, 0);
   if (reading.declaredTotal != null && sum !== reading.declaredTotal) return false;
   if (!baseline) return true;
+  for (const field of ['make', 'model', 'year'] as const) {
+    const prior = baseline.vehicle[field];
+    if (prior != null && prior !== '' && reading.vehicle[field] !== prior) return false;
+  }
   if (compareIntakeReadings(baseline, reading).treatmentDifferences > 0) return false;
   if (baseline.totalMxn != null && reading.declaredTotal != null && baseline.totalMxn !== reading.declaredTotal) return false;
   const covered = new Map<string, number>();
@@ -443,6 +489,59 @@ export function semanticReadingPromotable(reading: SemanticReading, baseline?: I
     covered.set(key, left - 1);
   }
   return true;
+}
+
+export function suggestVehicleFields(baseline: IntakeDraft, reading: SemanticReading): VehicleFieldSuggestion | null {
+  if (!reading.accepted) return null;
+  const contradictions: VehicleFieldContradiction[] = [];
+  const fill: { make: string | null; model: string | null; year: number | null } = { make: null, model: null, year: null };
+  const proposed = reading.vehicle;
+  for (const field of ['make', 'model', 'year'] as const) {
+    const current = baseline.vehicle[field];
+    const next = proposed[field];
+    const empty = current == null || current === '';
+    if (!empty && next != null && next !== '' && next !== current) {
+      contradictions.push({ field, draft: current, proposed: next });
+      continue;
+    }
+    if (empty && next != null && next !== '') {
+      if (field === 'year' && typeof next === 'number') fill.year = next;
+      if (field === 'make' && typeof next === 'string') fill.make = next;
+      if (field === 'model' && typeof next === 'string') fill.model = next;
+    }
+  }
+  if (fill.make == null && fill.model == null && fill.year == null && contradictions.length === 0) return null;
+  return { ...fill, provenance: 'human_declaration', contradictions, proof: '' };
+}
+
+export function bindVehicleSuggestion(
+  suggestion: VehicleFieldSuggestion,
+  input: { actorId: string; text: string; reviewToken: string },
+): VehicleFieldSuggestion {
+  return {
+    ...suggestion,
+    proof: createHash('sha256').update([
+      input.actorId,
+      input.text,
+      input.reviewToken,
+      suggestion.make ?? '',
+      suggestion.model ?? '',
+      suggestion.year == null ? '' : String(suggestion.year),
+    ].join('\n')).digest('hex'),
+  };
+}
+
+export function applySuggestedVehicle(draft: IntakeDraft, suggestion: VehicleFieldSuggestion): IntakeDraft {
+  return {
+    ...draft,
+    vehicle: {
+      ...draft.vehicle,
+      make: draft.vehicle.make == null || draft.vehicle.make === '' ? suggestion.make ?? draft.vehicle.make : draft.vehicle.make,
+      model: draft.vehicle.model == null || draft.vehicle.model === '' ? suggestion.model ?? draft.vehicle.model : draft.vehicle.model,
+      year: draft.vehicle.year == null ? suggestion.year ?? draft.vehicle.year : draft.vehicle.year,
+    },
+    lines: draft.lines.map((line) => ({ ...line })),
+  };
 }
 
 export function applySemanticReading(base: IntakeDraft, reading: SemanticReading, photoCount: number): IntakeDraft {
@@ -522,10 +621,11 @@ function readVehicle(record: Record<string, unknown>, source: string): {
     const inferredModel = citedName(inferred.model, source);
     const evidence = typeof inferred.evidence === 'string' ? inferred.evidence : '';
     const proposed = typeof inferred.make === 'string' ? inferred.make.trim() : '';
-    if (inferredModel === 'reject' || !proposed || !containsQuote(source, evidence)) return null;
-    const catalog = CATALOG_MAKES.get(fold(String(inferredModel ?? '')));
-    if (catalog === proposed && !containsQuote(source, proposed)) {
-      inference = { field: 'vehicle.make', value: proposed, provenance: 'catalog_inference' };
+    if (inferredModel !== 'reject' && proposed && containsQuote(source, evidence)) {
+      const catalog = CATALOG_MAKES.get(fold(String(inferredModel ?? '')));
+      if (catalog === proposed && !containsQuote(source, proposed)) {
+        inference = { field: 'vehicle.make', value: proposed, provenance: 'catalog_inference' };
+      }
     }
   }
   return {
@@ -539,17 +639,21 @@ function readVehicle(record: Record<string, unknown>, source: string): {
   };
 }
 
+function uncertainColor(): SemanticReading['colors'] {
+  return { exterior: null, exteriorSource: null, finish: null, baseColor: null, paintSystem: null };
+}
+
 function readColor(record: Record<string, unknown>, source: string): SemanticReading['colors'] | null {
   if (forbidden(record) || !sameKeys(record, COLOR_KEYS)) return null;
   const evidence = typeof record.evidence === 'string' ? record.evidence : '';
-  if (!containsQuote(source, evidence)) return null;
+  if (!containsQuote(source, evidence)) return uncertainColor();
   const exterior = citedName(record.exterior, evidence);
-  if (exterior === 'reject') return null;
+  if (exterior === 'reject') return uncertainColor();
   const named = typeof exterior === 'string' ? colorName(exterior) : null;
   const claimed = typeof record.paintSystem === 'string' ? record.paintSystem : null;
+  const usableClaim = claimed != null && PAINT_SYSTEMS.has(claimed as PaintSystem) ? claimed : null;
   const detected = explicitPaintSystem(evidence);
-  if (claimed != null && !PAINT_SYSTEMS.has(claimed as PaintSystem)) return null;
-  const paintSystem = detected && (claimed == null || claimed === detected) ? detected : null;
+  const paintSystem = detected && (usableClaim == null || usableClaim === detected) ? detected : null;
   const classified = classifyPaintColor(named, explicitFinishToken(evidence));
   return {
     exterior: named,
@@ -695,21 +799,75 @@ function dedupeLines(lines: IntakeLine[], gaps: string[], notes: string[]): Inta
   return kept;
 }
 
-function moneyReport(source: string): { lineAmounts: number[]; declared: number | null; conflict: boolean; cents: boolean } {
+export type QuoteMoneyAudit = {
+  lineAmounts: number[];
+  declared: number | null;
+  conflict: boolean;
+  cents: boolean;
+  discounts: number[];
+  conditionAmounts: number[];
+  repeatedAmounts: number;
+  jointPrices: number;
+};
+
+export function auditQuoteMoney(source: string): QuoteMoneyAudit {
   const lineAmounts: number[] = [];
   const declared: number[] = [];
+  const discounts: number[] = [];
+  const conditionAmounts: number[] = [];
   let cents = false;
+  let jointPrices = 0;
   for (const raw of source.split(/\n/)) {
     const line = raw.trim();
     if (!line) continue;
     const amounts = amountsIn(line);
     if (amounts.some((item) => item === 'cents')) cents = true;
     const numbers = amounts.filter((item): item is number => typeof item === 'number');
-    if (/^total\b/i.test(line)) declared.push(...numbers);
-    else lineAmounts.push(...numbers);
+    if (numbers.length === 0) continue;
+    const role = moneyRole(line);
+    if (role === 'total') declared.push(...numbers);
+    else if (role === 'discount') discounts.push(...numbers);
+    else if (role === 'condition') conditionAmounts.push(...numbers);
+    else {
+      if (jointPrice(line, numbers)) jointPrices += 1;
+      lineAmounts.push(...numbers);
+    }
+  }
+  const counts = new Map<number, number>();
+  let repeatedAmounts = 0;
+  for (const amount of lineAmounts) {
+    const seen = counts.get(amount) ?? 0;
+    if (seen > 0) repeatedAmounts += 1;
+    counts.set(amount, seen + 1);
   }
   const unique = [...new Set(declared)];
-  return { lineAmounts, declared: unique[0] ?? null, conflict: unique.length > 1, cents };
+  return {
+    lineAmounts,
+    declared: unique[0] ?? null,
+    conflict: unique.length > 1,
+    cents,
+    discounts,
+    conditionAmounts,
+    repeatedAmounts,
+    jointPrices,
+  };
+}
+
+function moneyRole(line: string): 'total' | 'discount' | 'condition' | 'line' {
+  const folded = fold(line);
+  if (/^total\b/.test(folded)) return 'total';
+  if (/\b(?:descuento|bonificacion)\b/.test(folded)) return 'discount';
+  if (/\b(?:anticipo|enganche)\b/.test(folded)) return 'condition';
+  if (/^(?:garantia|tiempo|entrega|condicion)\b/.test(folded) || /\bdias habiles\b/.test(folded)) return 'condition';
+  return 'line';
+}
+
+function jointPrice(line: string, amounts: number[]): boolean {
+  if (amounts.length !== 1) return false;
+  const folded = fold(line.split('$')[0] ?? '');
+  if (/\b(?:ambas|conjunto|global|paquete)\b/.test(folded)) return true;
+  const pieces = folded.split(/\sy\s|,/).map((item) => item.trim()).filter((item) => /[a-z]{4,}/.test(item));
+  return pieces.length >= 2;
 }
 
 function amountsIn(line: string): Array<number | 'cents'> {

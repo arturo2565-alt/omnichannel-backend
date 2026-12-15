@@ -1,7 +1,7 @@
 import { extractHumanIntake } from './intake-extract';
-import { prepareHumanIntake } from './intake-session';
+import { prepareHumanIntake, registerHumanIntake } from './intake-session';
 import { intakeSemanticCaller, semanticResponseFormat, semanticSampling } from './intake-semantic-client';
-import { applySemanticReading, clearSemanticInterpretationCache, interpretSemanticProposal, recallSemanticInterpretation, rememberSemanticInterpretation, SEMANTIC_INSTRUCTION, SEMANTIC_RESPONSE_SCHEMA, SEMANTIC_WITHHELD_NOTE, semanticCacheKey, semanticModelInput, semanticReadingPromotable } from './intake-semantic';
+import { applySemanticReading, applySuggestedVehicle, auditQuoteMoney, clearSemanticInterpretationCache, interpretSemanticProposal, recallSemanticInterpretation, rememberSemanticInterpretation, SEMANTIC_INSTRUCTION, SEMANTIC_RESPONSE_SCHEMA, SEMANTIC_WITHHELD_NOTE, semanticCacheKey, semanticModelInput, semanticReadingPromotable, semanticReadingStanding, suggestVehicleFields } from './intake-semantic';
 
 const CRETA = [
   'creta 2022 gris bicapa',
@@ -496,6 +496,521 @@ describe('intérprete semántico', () => {
     expect(timedOut.semantic?.applied).toBe(false);
     expect(timedOut.lines.map((item) => item.priceMxn)).toEqual([3800, 1900]);
     expect(timedOut.totalMxn).toBe(5700);
+  });
+
+  it('separa el Fiat omitido en JSON válido, evidencia parcial y lectura no aplicable', () => {
+    const exact = [
+      'Fiat Uno 2020 rojo',
+      '',
+      'Reparación y pintura:',
+      '',
+      '- Puerta trasera derecha: $3,800.',
+      '- Estribo lateral derecho: $1,900.',
+      '',
+      'TOTAL ESTIMADO: $5,700 MXN.',
+    ].join('\n');
+    const audit = auditQuoteMoney(exact);
+    expect(audit.lineAmounts).toEqual([3800, 1900]);
+    expect(audit.declared).toBe(5700);
+    expect(audit.discounts).toEqual([]);
+    const omitted = interpretSemanticProposal({
+      ...fiatProposal(),
+      lines: [line('Puerta trasera derecha', null, 'repair_paint', 'work', null, null, 3800, false, 'Puerta trasera derecha: $3,800.')],
+    }, exact);
+    const standing = semanticReadingStanding(omitted, extractHumanIntake(exact, 0, ''));
+    expect(standing).toEqual({
+      jsonValid: true,
+      evidenceBacked: true,
+      financiallyComplete: false,
+      readyToReplaceDraft: false,
+    });
+    expect(omitted.lines.map((item) => item.priceMxn)).toEqual([3800]);
+    expect(omitted.gaps).toContain('importe_omitido');
+    expect(omitted.declaredTotal).toBe(5700);
+
+    const droppedModel = interpretSemanticProposal({
+      ...fiatProposal(),
+      vehicle: { declared: { make: 'Fiat', model: null, year: 2020 }, inferred: null },
+    }, exact);
+    const withModel = extractHumanIntake(exact, 0, '');
+    withModel.vehicle = { ...withModel.vehicle, model: 'Uno' };
+    expect(droppedModel.accepted).toBe(true);
+    expect(droppedModel.complete).toBe(true);
+    expect(semanticReadingPromotable(droppedModel, withModel)).toBe(false);
+    expect(semanticReadingStanding(droppedModel, withModel).readyToReplaceDraft).toBe(false);
+    const renamed = extractHumanIntake(exact, 0, '');
+    renamed.vehicle = { ...renamed.vehicle, model: 'Uno Way' };
+    expect(semanticReadingPromotable(interpretSemanticProposal(fiatProposal(), exact), renamed)).toBe(false);
+  });
+
+  it('conserva vehículo y partidas cuando la evidencia de color llega vacía', async () => {
+    const exact = [
+      'Fiat Uno 2020 rojo',
+      '',
+      'Reparación y pintura:',
+      '',
+      '- Puerta trasera derecha: $3,800.',
+      '- Estribo lateral derecho: $1,900.',
+      '',
+      'TOTAL ESTIMADO: $5,700 MXN.',
+    ].join('\n');
+    const reading = interpretSemanticProposal({
+      ...fiatProposal(),
+      color: { exterior: 'rojo', paintSystem: 'TRICOAT', evidence: '' },
+      vehicle: {
+        declared: { make: 'Fiat', model: 'Uno', year: 2020 },
+        inferred: { make: 'Fiat', model: 'Uno', evidence: '' },
+      },
+    }, exact);
+    expect(reading.accepted).toBe(true);
+    expect(reading.complete).toBe(true);
+    expect(reading.colors).toMatchObject({ exterior: null, paintSystem: null, exteriorSource: null });
+    expect(reading.inferences).toEqual([]);
+    expect(reading.vehicle).toEqual({ make: 'Fiat', model: 'Uno', year: 2020, variant: null });
+    expect(reading.lines.map((item) => item.priceMxn)).toEqual([3800, 1900]);
+    const deterministic = extractHumanIntake(exact, 0, '');
+    expect(semanticReadingPromotable(reading, deterministic)).toBe(true);
+    const evaluated = await prepareHumanIntake(env('evaluate'), owner, { text: exact }, { model: async () => ({
+      ...fiatProposal(),
+      color: { exterior: 'rojo', paintSystem: null, evidence: '' },
+    }) });
+    expect(evaluated.semantic?.applied).toBe(false);
+    expect(evaluated.lines.map((item) => item.priceMxn)).toEqual([3800, 1900]);
+    expect(evaluated.totalMxn).toBe(5700);
+  });
+
+  it('audita importes repetidos, precio conjunto, descuento, anticipo y refacción con montaje sin inventar partidas', () => {
+    const repeated = [
+      'Mazda 3 2018 gris',
+      'Reparación y pintura:',
+      '- Puerta delantera izquierda: $2,400',
+      '- Puerta delantera derecha: $2,400',
+      'Total: $4,800',
+    ].join('\n');
+    const repeatedAudit = auditQuoteMoney(repeated);
+    expect(repeatedAudit.lineAmounts).toEqual([2400, 2400]);
+    expect(repeatedAudit.repeatedAmounts).toBe(1);
+    expect(repeatedAudit.declared).toBe(4800);
+    const oneDoor = interpretSemanticProposal({
+      vehicle: { declared: { make: 'Mazda', model: '3', year: 2018 }, inferred: null },
+      color: { exterior: 'gris', paintSystem: null, evidence: 'Mazda 3 2018 gris' },
+      lines: [line('Puerta delantera izquierda', null, 'repair_paint', 'work', null, null, 2400, false, 'Puerta delantera izquierda: $2,400')],
+      conditions: [],
+      ambiguities: [],
+    }, repeated);
+    expect(oneDoor.omittedAmounts).toBe(1);
+    expect(oneDoor.complete).toBe(false);
+    expect(semanticReadingPromotable(oneDoor)).toBe(false);
+
+    const joint = [
+      'Nissan Versa 2021 blanco',
+      'Reparación y pintura:',
+      '- Fascia y puerta: $7,500',
+      'Total: $7,500',
+    ].join('\n');
+    const jointAudit = auditQuoteMoney(joint);
+    expect(jointAudit.jointPrices).toBe(1);
+    expect(jointAudit.lineAmounts).toEqual([7500]);
+    const split = interpretSemanticProposal({
+      vehicle: { declared: { make: 'Nissan', model: 'Versa', year: 2021 }, inferred: null },
+      color: { exterior: 'blanco', paintSystem: null, evidence: 'Nissan Versa 2021 blanco' },
+      lines: [
+        line('Fascia', null, 'repair_paint', 'work', null, null, 4000, false, 'Fascia y puerta: $7,500'),
+        line('puerta', null, 'repair_paint', 'work', null, null, 3500, false, 'Fascia y puerta: $7,500'),
+      ],
+      conditions: [],
+      ambiguities: [],
+    }, joint);
+    expect(split.lines).toEqual([]);
+    expect(split.complete).toBe(false);
+    expect(semanticReadingPromotable(split)).toBe(false);
+    const kept = interpretSemanticProposal({
+      vehicle: { declared: { make: 'Nissan', model: 'Versa', year: 2021 }, inferred: null },
+      color: { exterior: 'blanco', paintSystem: null, evidence: 'Nissan Versa 2021 blanco' },
+      lines: [line('Fascia y puerta', null, 'repair_paint', 'work', null, null, 7500, false, 'Fascia y puerta: $7,500')],
+      conditions: [],
+      ambiguities: [],
+    }, joint);
+    expect(kept.lines.map((item) => item.priceMxn)).toEqual([7500]);
+    expect(kept.complete).toBe(true);
+
+    const discount = [
+      'Seat Ibiza 2017 negro',
+      'Reparación y pintura:',
+      '- Cofre: $3,800',
+      'Descuento: $300',
+      'Total: $3,500',
+    ].join('\n');
+    const discountAudit = auditQuoteMoney(discount);
+    expect(discountAudit.lineAmounts).toEqual([3800]);
+    expect(discountAudit.discounts).toEqual([300]);
+    expect(discountAudit.declared).toBe(3500);
+    const discounted = interpretSemanticProposal({
+      vehicle: { declared: { make: 'Seat', model: 'Ibiza', year: 2017 }, inferred: null },
+      color: { exterior: 'negro', paintSystem: null, evidence: 'Seat Ibiza 2017 negro' },
+      lines: [line('Cofre', null, 'repair_paint', 'work', null, null, 3800, false, 'Cofre: $3,800')],
+      conditions: [],
+      ambiguities: [],
+    }, discount);
+    expect(discounted.lines.map((item) => item.priceMxn)).toEqual([3800]);
+    expect(discounted.gaps).not.toContain('importe_omitido');
+    expect(discounted.gaps).not.toContain('total_distinto');
+    expect(discounted.notes.join(' ')).toContain('No se convirtió en una partida');
+    expect(semanticReadingStanding(discounted).financiallyComplete).toBe(true);
+    expect(semanticReadingStanding(discounted).readyToReplaceDraft).toBe(false);
+
+    const advance = [
+      'Chevrolet Aveo 2020 gris',
+      'Reparación y pintura:',
+      '- Salpicadera izquierda: $2,900',
+      'Anticipo: $1,000',
+      'Total: $2,900',
+    ].join('\n');
+    const advanceAudit = auditQuoteMoney(advance);
+    expect(advanceAudit.conditionAmounts).toEqual([1000]);
+    expect(advanceAudit.lineAmounts).toEqual([2900]);
+    const withoutAdvance = interpretSemanticProposal({
+      vehicle: { declared: { make: 'Chevrolet', model: 'Aveo', year: 2020 }, inferred: null },
+      color: { exterior: 'gris', paintSystem: null, evidence: 'Chevrolet Aveo 2020 gris' },
+      lines: [line('Salpicadera izquierda', null, 'repair_paint', 'work', null, null, 2900, false, 'Salpicadera izquierda: $2,900')],
+      conditions: [],
+      ambiguities: [],
+    }, advance);
+    expect(withoutAdvance.complete).toBe(true);
+    expect(withoutAdvance.omittedAmounts).toBe(0);
+    const inventedAdvance = interpretSemanticProposal({
+      vehicle: { declared: { make: 'Chevrolet', model: 'Aveo', year: 2020 }, inferred: null },
+      color: { exterior: 'gris', paintSystem: null, evidence: 'Chevrolet Aveo 2020 gris' },
+      lines: [
+        line('Salpicadera izquierda', null, 'repair_paint', 'work', null, null, 2900, false, 'Salpicadera izquierda: $2,900'),
+        line('Anticipo', null, 'repair_paint', 'work', null, null, 1000, false, 'Anticipo: $1,000'),
+      ],
+      conditions: [],
+      ambiguities: [],
+    }, advance);
+    expect(inventedAdvance.lines.map((item) => item.priceMxn)).toEqual([2900, 1000]);
+    expect(inventedAdvance.gaps).toContain('importe_sin_respaldo');
+    expect(inventedAdvance.complete).toBe(false);
+    expect(semanticReadingPromotable(inventedAdvance)).toBe(false);
+
+    const parts = [
+      'Volkswagen Jetta 2016 plata',
+      'Refacción y montaje:',
+      '- Refacción de faro: $1,800',
+      '- Montaje de faro: $700',
+      'Total: $2,500',
+    ].join('\n');
+    const partsAudit = auditQuoteMoney(parts);
+    expect(partsAudit.lineAmounts).toEqual([1800, 700]);
+    expect(partsAudit.jointPrices).toBe(0);
+    const separated = interpretSemanticProposal({
+      vehicle: { declared: { make: 'Volkswagen', model: 'Jetta', year: 2016 }, inferred: null },
+      color: { exterior: 'plata', paintSystem: null, evidence: 'Volkswagen Jetta 2016 plata' },
+      lines: [
+        line('faro', null, 'replace', 'replacement_part', null, null, 1800, false, 'Refacción de faro: $1,800'),
+        line('faro', null, 'mount', 'work', null, null, 700, false, 'Montaje de faro: $700'),
+      ],
+      conditions: [],
+      ambiguities: [],
+    }, parts);
+    expect(separated.lines.map((item) => [item.charge, item.treatment, item.priceMxn])).toEqual([
+      ['replacement_part', 'replace', 1800],
+      ['work', 'mount', 700],
+    ]);
+    expect(separated.complete).toBe(true);
+    expect(semanticReadingPromotable(separated, extractHumanIntake(parts, 0, ''))).toBe(true);
+  });
+
+  it('propone solo la identidad citada y no toca las partidas', async () => {
+    const omitted = {
+      ...fiatProposal(),
+      lines: [line('Puerta trasera derecha', null, 'repair_paint', 'work', null, null, 3800, false, 'Puerta trasera derecha: $3,800')],
+    };
+    const fiatDraft = extractHumanIntake(FIAT, 0, '');
+    const fiatReading = interpretSemanticProposal(omitted, FIAT);
+    const fiatSuggestion = suggestVehicleFields(fiatDraft, fiatReading);
+    expect(fiatSuggestion).toMatchObject({
+      make: 'Fiat',
+      model: 'Uno',
+      year: 2020,
+      provenance: 'human_declaration',
+      contradictions: [],
+    });
+    expect(semanticReadingPromotable(fiatReading, fiatDraft)).toBe(false);
+    const fiatKept = applySuggestedVehicle(fiatDraft, fiatSuggestion!);
+    expect(fiatKept.lines.map((item) => item.priceMxn)).toEqual(fiatDraft.lines.map((item) => item.priceMxn));
+    expect(fiatKept.totalMxn).toBe(fiatDraft.totalMxn);
+    const before = await prepareHumanIntake(env('evaluate'), owner, { text: FIAT }, { model: async () => omitted });
+    const applied = await prepareHumanIntake(env('evaluate'), owner, {
+      text: FIAT,
+      applySuggestedVehicle: true,
+      reviewToken: before.reviewToken,
+      vehicleSuggestionProof: before.semantic?.vehicleSuggestion?.proof,
+    }, { model: async () => omitted });
+    expect(before.vehicle.make).toBeNull();
+    expect(before.semantic?.applied).toBe(false);
+    expect(before.semantic?.vehicleSuggestion?.make).toBe('Fiat');
+    expect(applied.vehicle).toMatchObject({ make: 'Fiat', model: 'Uno', year: 2020 });
+    expect(applied.lines.map((item) => [item.part, item.priceMxn, item.treatment])).toEqual(
+      before.lines.map((item) => [item.part, item.priceMxn, item.treatment]),
+    );
+    expect(applied.totalMxn).toBe(before.totalMxn);
+    expect(applied.reviewToken).not.toBe(before.reviewToken);
+    expect(applied.semantic?.applied).toBe(false);
+    expect(applied.semantic?.vehicleSuggestion).toBeNull();
+
+    const renault = [
+      'Renault Duster 2019 blanco',
+      'Reparación y pintura:',
+      '- Salpiquera delantera izquierda: $4,200',
+      'Total: $4,200',
+    ].join('\n');
+    const renaultReading = interpretSemanticProposal({
+      vehicle: { declared: { make: 'Renault', model: 'Duster', year: 2019 }, inferred: null },
+      color: { exterior: 'blanco', paintSystem: null, evidence: 'Renault Duster 2019 blanco' },
+      lines: [line('Salpiquera delantera izquierda', null, 'repair_paint', 'work', null, null, 4200, false, 'Salpiquera delantera izquierda: $4,200')],
+      conditions: [],
+      ambiguities: [],
+    }, renault);
+    const renaultDraft = extractHumanIntake(renault, 0, '');
+    expect(suggestVehicleFields(renaultDraft, renaultReading)).toMatchObject({ make: 'Renault', model: 'Duster', year: 2019 });
+    expect(applySuggestedVehicle(renaultDraft, suggestVehicleFields(renaultDraft, renaultReading)!).lines).toEqual(renaultDraft.lines);
+
+    const mazda = [
+      'Mazda 3 2018 gris',
+      'Reparación y pintura:',
+      '- Puerta delantera izquierda: $2,400',
+      '- Costado derecho: $3,100',
+      'Total: $5,500',
+    ].join('\n');
+    const mazdaReading = interpretSemanticProposal(mazdaReadingProposal(), mazda);
+    const mazdaDraft = extractHumanIntake(mazda, 0, '');
+    expect(suggestVehicleFields(mazdaDraft, mazdaReading)).toBeNull();
+    expect(mazdaDraft.vehicle).toMatchObject({ make: 'Mazda', model: '3', year: 2018 });
+
+    const golf = [
+      'Volkswagen Golf MK2',
+      'Pintura:',
+      '- Puerta: $5,500',
+      '- Costado: $5,000',
+      'Total: $10,500',
+    ].join('\n');
+    const golfDraft = extractHumanIntake(golf, 0, '');
+    const golfReading = interpretSemanticProposal({
+      vehicle: { declared: { make: 'Volkswagen', model: 'Golf MK2', year: null }, inferred: null },
+      color: { exterior: null, paintSystem: null, evidence: '' },
+      lines: [
+        line('Puerta', null, 'paint', 'work', null, null, 5500, false, 'Puerta: $5,500'),
+        line('Costado', null, 'paint', 'work', null, null, 5000, false, 'Costado: $5,000'),
+      ],
+      conditions: [],
+      ambiguities: [],
+    }, golf);
+    expect(golfDraft.vehicle).toMatchObject({ make: 'Volkswagen', model: 'Golf', variant: 'MK2' });
+    expect(suggestVehicleFields(golfDraft, golfReading)?.contradictions).toEqual([
+      { field: 'model', draft: 'Golf', proposed: 'Golf MK2' },
+    ]);
+    expect(semanticReadingPromotable(golfReading, golfDraft)).toBe(false);
+    const golfKept = applySuggestedVehicle(golfDraft, suggestVehicleFields(golfDraft, golfReading)!);
+    expect(golfKept.vehicle).toEqual(golfDraft.vehicle);
+    expect(golfKept.lines.map((item) => item.priceMxn)).toEqual(golfDraft.lines.map((item) => item.priceMxn));
+
+    const mercedes = [
+      'Mercedes-Benz ML 350 2012',
+      'Reparación y pintura:',
+      '- Salpicadera: $3,700',
+      'Total: $3,700',
+    ].join('\n');
+    const mercedesDraft = extractHumanIntake(mercedes, 0, '');
+    const mercedesReading = interpretSemanticProposal({
+      vehicle: { declared: { make: 'Mercedes-Benz', model: 'ML 350', year: 2012 }, inferred: null },
+      color: { exterior: null, paintSystem: null, evidence: '' },
+      lines: [line('Salpicadera', null, 'repair_paint', 'work', null, null, 3700, false, 'Salpicadera: $3,700')],
+      conditions: [],
+      ambiguities: [],
+    }, mercedes);
+    expect(mercedesDraft.vehicle).toMatchObject({ make: 'Mercedes', model: 'Benz ML', year: 2012 });
+    expect(suggestVehicleFields(mercedesDraft, mercedesReading)?.contradictions.map((item) => item.field)).toEqual(['make', 'model']);
+    expect(applySuggestedVehicle(mercedesDraft, suggestVehicleFields(mercedesDraft, mercedesReading)!).vehicle).toEqual(mercedesDraft.vehicle);
+    expect(semanticReadingPromotable(mercedesReading, mercedesDraft)).toBe(false);
+
+    const aveo = [
+      'Chevrolet Aveo 2025 gris',
+      'Reparación y pintura:',
+      '- Puerta: $2,900',
+      '- Costado: $3,400',
+      'Total: $6,300',
+    ].join('\n');
+    const aveoDraft = extractHumanIntake(aveo, 0, '');
+    const aveoReading = interpretSemanticProposal({
+      vehicle: { declared: { make: 'Chevrolet', model: 'Aveo', year: 2025 }, inferred: null },
+      color: { exterior: 'gris', paintSystem: null, evidence: 'Chevrolet Aveo 2025 gris' },
+      lines: [line('Costado', null, 'repair_paint', 'work', null, null, 3400, false, 'Costado: $3,400')],
+      conditions: [],
+      ambiguities: [],
+    }, aveo);
+    expect(aveoReading.complete).toBe(false);
+    expect(suggestVehicleFields(aveoDraft, aveoReading)).toBeNull();
+    expect(aveoReading.lines.map((item) => item.priceMxn)).toEqual([3400]);
+    expect(aveoDraft.lines.map((item) => item.priceMxn)).toEqual([2900, 3400]);
+    expect(semanticReadingPromotable(aveoReading, aveoDraft)).toBe(false);
+
+    const kia = [
+      'Kia K4 2027',
+      'Reparación y pintura:',
+      '- Puerta delantera izquierda: $3,000',
+      '- Puerta delantera derecha: $3,000',
+      'Total: $6,000',
+    ].join('\n');
+    const kiaDraft = extractHumanIntake(kia, 0, '');
+    const kiaReading = interpretSemanticProposal({
+      vehicle: { declared: { make: 'Kia', model: null, year: 2027 }, inferred: null },
+      color: { exterior: null, paintSystem: null, evidence: '' },
+      lines: [
+        line('Puerta delantera izquierda', null, 'repair_paint', 'work', null, null, 3000, false, 'Puerta delantera izquierda: $3,000'),
+        line('Puerta delantera derecha', null, 'repair_paint', 'work', null, null, 3000, false, 'Puerta delantera derecha: $3,000'),
+      ],
+      conditions: [],
+      ambiguities: [],
+    }, kia);
+    expect(kiaDraft.vehicle).toMatchObject({ make: 'Kia', model: 'K4', year: 2027 });
+    expect(kiaReading.vehicle.model).toBeNull();
+    expect(suggestVehicleFields(kiaDraft, kiaReading)).toBeNull();
+    expect(semanticReadingPromotable(kiaReading, kiaDraft)).toBe(false);
+    expect(kiaDraft.lines.map((item) => item.priceMxn)).toEqual([3000, 3000]);
+
+    const creta = interpretSemanticProposal(proposal(), CRETA);
+    const emptyVehicle = extractHumanIntake(CRETA, 0, '');
+    emptyVehicle.vehicle = { make: null, model: null, year: null, variant: null };
+    const cretaSuggestion = suggestVehicleFields(emptyVehicle, creta);
+    expect(cretaSuggestion?.make).toBeNull();
+    expect(cretaSuggestion?.model).toBe('Creta');
+    expect(JSON.stringify(cretaSuggestion)).not.toContain('Hyundai');
+  });
+
+  it('certifica la aplicación del vehículo y rechaza una propuesta ajena', async () => {
+    const omitted = {
+      ...fiatProposal(),
+      lines: [line('Puerta trasera derecha', null, 'repair_paint', 'work', null, null, 3800, false, 'Puerta trasera derecha: $3,800')],
+    };
+    const before = await prepareHumanIntake(env('evaluate'), owner, { text: FIAT }, { model: async () => omitted });
+    expect(before.totalMxn).toBe(5700);
+    expect(before.lines.map((item) => item.priceMxn)).toEqual([3800, 1900]);
+    const proof = before.semantic?.vehicleSuggestion?.proof ?? '';
+    const applied = await prepareHumanIntake(env('evaluate'), owner, {
+      text: FIAT,
+      applySuggestedVehicle: true,
+      reviewToken: before.reviewToken,
+      vehicleSuggestionProof: proof,
+    }, { model: async () => omitted });
+    expect(applied.vehicle).toMatchObject({ make: 'Fiat', model: 'Uno', year: 2020 });
+    expect(applied.lines.map((item) => item.priceMxn)).toEqual([3800, 1900]);
+    expect(applied.totalMxn).toBe(5700);
+    expect(applied.reviewToken).not.toBe(before.reviewToken);
+    expect(applied.semantic?.applied).toBe(false);
+    const writes: string[] = [];
+    const held = await registerHumanIntake(env('evaluate'), owner, {
+      text: FIAT,
+      intakeReviewed: true,
+      reviewToken: before.reviewToken,
+      applySuggestedVehicle: true,
+      vehicleSuggestionProof: proof,
+    }, {
+      model: async () => omitted,
+      transport: async () => {
+        writes.push('register');
+        return new Response('{}', { status: 201 });
+      },
+    });
+    expect(held.disposition).toBe('requiere_correccion');
+    expect(held.recordId).toBeUndefined();
+    expect(writes).toEqual([]);
+
+    const stale = prepareHumanIntake(env('evaluate'), owner, {
+      text: FIAT,
+      applySuggestedVehicle: true,
+      reviewToken: before.reviewToken,
+      vehicleSuggestionProof: 'caducada',
+    }, { model: async () => omitted });
+    await expect(stale).rejects.toMatchObject({ code: 'rejected' });
+    const otherOwner = prepareHumanIntake(env('evaluate'), { ...owner, userId: 'owner-2' }, {
+      text: FIAT,
+      applySuggestedVehicle: true,
+      reviewToken: before.reviewToken,
+      vehicleSuggestionProof: proof,
+    }, { model: async () => omitted });
+    await expect(otherOwner).rejects.toMatchObject({ code: 'rejected' });
+    const renaultText = [
+      'Renault Duster 2019 blanco',
+      'Reparación y pintura:',
+      '- Salpiquera delantera izquierda: $4,200',
+      'Total: $4,200',
+    ].join('\n');
+    const otherText = prepareHumanIntake(env('evaluate'), owner, {
+      text: renaultText,
+      applySuggestedVehicle: true,
+      reviewToken: before.reviewToken,
+      vehicleSuggestionProof: proof,
+    }, { model: async () => ({
+      vehicle: { declared: { make: 'Renault', model: 'Duster', year: 2019 }, inferred: null },
+      color: { exterior: 'blanco', paintSystem: null, evidence: 'Renault Duster 2019 blanco' },
+      lines: [line('Salpiquera delantera izquierda', null, 'repair_paint', 'work', null, null, 4200, false, 'Salpiquera delantera izquierda: $4,200')],
+      conditions: [],
+      ambiguities: [],
+    }) });
+    await expect(otherText).rejects.toMatchObject({ code: 'rejected' });
+
+    const jac = [
+      'JAC J7 2022 rojo',
+      'Reparación y pintura:',
+      '- Puerta: $4,400',
+      '- Costado: $3,700',
+      '- Fascia: $3,500',
+      'Total: $11,600',
+    ].join('\n');
+    const jacReading = interpretSemanticProposal({
+      vehicle: { declared: { make: 'JAC', model: 'J7', year: 2022 }, inferred: null },
+      color: { exterior: 'rojo', paintSystem: null, evidence: 'JAC J7 2022 rojo' },
+      lines: [
+        line('Puerta', null, 'repair_paint', 'work', null, null, 4400, false, 'Puerta: $4,400'),
+        line('Costado', null, 'repair_paint', 'work', null, null, 3700, false, 'Costado: $3,700'),
+        line('Fascia', null, 'repair_paint', 'work', null, null, 3500, false, 'Fascia: $3,500'),
+      ],
+      conditions: [],
+      ambiguities: [],
+    }, jac);
+    const jacDraft = extractHumanIntake(jac, 0, '');
+    const jacSuggestion = suggestVehicleFields(jacDraft, jacReading);
+    expect(jacReading.vehicle.model).toBeNull();
+    expect(jacSuggestion).toMatchObject({ make: 'JAC', model: null, year: 2022 });
+    expect(JSON.stringify(jacSuggestion)).not.toContain('J7');
+    const jacKept = applySuggestedVehicle(jacDraft, jacSuggestion!);
+    expect(jacKept.vehicle.model).toBeNull();
+    expect(jacKept.lines.map((item) => item.priceMxn)).toEqual(jacDraft.lines.map((item) => item.priceMxn));
+
+    const partial = [
+      'Volkswagen Jetta 2013 gris',
+      'Reparación y pintura:',
+      '- Puerta: $4,500',
+      '- Costado: $4,000',
+      '- Fascia: $6,500',
+      'Total: $15,000',
+    ].join('\n');
+    const partialDraft = extractHumanIntake(partial, 0, '');
+    const partialReading = interpretSemanticProposal({
+      vehicle: { declared: { make: 'Volkswagen', model: 'Jetta', year: 2013 }, inferred: null },
+      color: { exterior: 'gris', paintSystem: null, evidence: 'Volkswagen Jetta 2013 gris' },
+      lines: [
+        line('Puerta', null, 'repair_paint', 'work', null, null, 4500, false, 'Puerta: $4,500'),
+        line('Costado', null, 'repair_paint', 'work', null, null, 4000, false, 'Costado: $4,000'),
+      ],
+      conditions: [],
+      ambiguities: [],
+    }, partial);
+    expect(partialReading.complete).toBe(false);
+    expect(suggestVehicleFields(partialDraft, partialReading)).toBeNull();
+    expect(partialDraft.lines.map((item) => item.priceMxn)).toEqual([4500, 4000, 6500]);
+    expect(semanticReadingPromotable(partialReading, partialDraft)).toBe(false);
   });
 });
 
