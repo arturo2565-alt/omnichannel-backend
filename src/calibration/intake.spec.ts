@@ -1,6 +1,6 @@
 import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { crc32 } from 'node:zlib';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { CalibrationCloudinaryArchive, type CloudinaryGateway } from './calibration-cloudinary-archive';
 import {
@@ -12,7 +12,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { minimalDecodablePng } from './calibration-image-archive.service';
 import { extractHumanIntake, readGroundedExtraction, readModelSuggestion } from './intake-extract';
 import { isAgentIntake, storedIntakeOrigin } from './intake-origin';
-import { prepareHumanIntake, registerHumanIntake } from './intake-session';
+import { clearPreparedPhotoCache, forgetExpiredPreparedPhotos, prepareHumanIntake, registerHumanIntake } from './intake-session';
 import { importPartIntervention, presentPartIntervention, type InterventionFiles } from './part-intervention';
 import { IntakeController, parseBody } from './intake.module';
 import { SeverityError, assertSeverityRead, assertSeverityWrite, type SeverityFiles } from './severity-annotation';
@@ -252,6 +252,57 @@ describe('CAL-033 ingreso humano', () => {
     }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' });
     expect(again.disposition).toBe('ya_existe');
     expect(again.recordId).toBe(recorded.recordId);
+  });
+
+  it('reutiliza el SHA-256 ya comprobado y no entrega esas fotos a otro dueño', async () => {
+    clearPreparedPhotoCache();
+    const route = routed();
+    const env = stagingEnv();
+    const bytes = minimalDecodablePng([180, 20, 30]);
+    const sha = createHash('sha256').update(bytes).digest('hex');
+    const photos = photosOf([bytes]);
+    const prepared = await prepareHumanIntake(env, owner, { text: QUOTE, photos });
+    expect(prepared.timings.reusedPhotos).toBe(0);
+    expect(prepared.timings.shaMs).toEqual(expect.any(Number));
+    const warmed = await prepareHumanIntake(env, owner, { text: QUOTE, photos });
+    expect(warmed.timings.reusedPhotos).toBe(1);
+    expect(warmed.reviewToken).toBe(prepared.reviewToken);
+    const recorded = await registerHumanIntake(env, owner, {
+      text: QUOTE,
+      photos: [{ sha256: sha }],
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' });
+    expect(recorded.disposition).toBe('registrado');
+    expect(recorded.photoArchive).toBe('archivado');
+    expect(recorded.timings.reusedPhotos).toBe(1);
+    expect(recorded.timings.githubReadMs).toEqual(expect.any(Number));
+    expect(recorded.timings.documentWriteMs).toEqual(expect.any(Number));
+    expect(recorded.timings.networkMs).toBe(recorded.timings.uploadMs + recorded.timings.writeMs);
+    expect(recorded.timings.backendMs).toBeGreaterThanOrEqual(0);
+    expect(recorded.timings.approvalMs).toBe(recorded.timings.verifyMs);
+    const other = { ...owner, userId: 'owner-2' };
+    await expect(registerHumanIntake(env, other, {
+      text: QUOTE,
+      photos: [{ sha256: sha }],
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' })).rejects.toMatchObject({ code: 'invalid' });
+    const repeated = await registerHumanIntake(env, owner, {
+      text: QUOTE,
+      photos: [{ sha256: sha }],
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' });
+    expect(repeated.disposition).toBe('ya_existe');
+    expect(repeated.recordId).toBe(recorded.recordId);
+    expect(forgetExpiredPreparedPhotos(Date.now() + 10 * 60 * 1000 + 1)).toBe(1);
+    await expect(registerHumanIntake(env, owner, {
+      text: QUOTE,
+      photos: [{ sha256: sha }],
+      reviewToken: prepared.reviewToken,
+      intakeReviewed: true,
+    }, { transport: route.transport, photos: route.photos, severityFiles: route.severityFiles, clock: () => '2026-12-04T16:00:00.000Z' })).rejects.toMatchObject({ code: 'invalid' });
   });
 
   it('guarda la advertencia humana sin cambiar el precio ni el expediente histórico', async () => {

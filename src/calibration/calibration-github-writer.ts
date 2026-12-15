@@ -215,6 +215,8 @@ export class CalibrationGithubWriter {
   /**
    * Stores a photo manifest only when the caller already proved the checksum.
    * An existing manifest with the same SHA is reused. A different SHA conflicts.
+   * `observed.present === false` skips a second GET after a miss in this request.
+   * If the create collides, the SHA is read once and the same rule applies.
    */
   async saveVerifiedPhoto(document: {
     photo_id: string;
@@ -222,7 +224,7 @@ export class CalibrationGithubWriter {
     content_sha256: string;
     storage_status: 'verified';
     [key: string]: unknown;
-  }): Promise<string> {
+  }, observed?: { present: false }): Promise<string> {
     if (!CASE_PATTERN.test(document.case_id) || !/^IMG-[0-9]{6}$/.test(document.photo_id)) {
       throw new CalibrationConflictError('Photo manifest identity is invalid');
     }
@@ -230,13 +232,30 @@ export class CalibrationGithubWriter {
       throw new CalibrationConflictError('A photo manifest requires a verified checksum');
     }
     const path = `data/photos/${document.case_id}/${document.photo_id}.json`;
+    const message = `cal: verify photo ${document.case_id} ${document.photo_id}`;
+    if (observed?.present === false) {
+      try {
+        return await this.save(path, canonical(document), message);
+      } catch (err) {
+        if (!(err instanceof CalibrationConflictError)) throw err;
+        return this.reuseOrRejectPhoto(path, document.content_sha256, err);
+      }
+    }
     const existing = await this.read(path);
     if (existing) {
       const parsed = JSON.parse(existing.content) as { content_sha256?: string };
       if (parsed.content_sha256 === document.content_sha256) return 'pre-existing';
       throw new CalibrationConflictError('Photo id already stores different content');
     }
-    return this.save(path, canonical(document), `cal: verify photo ${document.case_id} ${document.photo_id}`);
+    return this.save(path, canonical(document), message);
+  }
+
+  private async reuseOrRejectPhoto(path: string, sha: string, err: CalibrationConflictError): Promise<string> {
+    const existing = await this.read(path);
+    if (!existing) throw err;
+    const parsed = JSON.parse(existing.content) as { content_sha256?: string };
+    if (parsed.content_sha256 === sha) return 'pre-existing';
+    throw new CalibrationConflictError('Photo id already stores different content');
   }
 
   async readPhotoManifest(caseId: string, photoId: string): Promise<Record<string, unknown> | null> {

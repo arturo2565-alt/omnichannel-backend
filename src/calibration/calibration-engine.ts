@@ -293,15 +293,15 @@ export class CalibrationEngine {
 
   private async archivePhotos(
     written: CalibrationRecordResult,
-    images: readonly Buffer[],
+    images: readonly CheckedImage[],
   ): Promise<CalibrationRecordResult> {
     if (!this.photos) {
       return { ...written, photoArchiveStatus: 'pending_private_archive', photoRefs: [], orphanPhotoRefs: [] };
     }
-    const prepared = images.map((bytes, index) => ({
-      bytes,
+    const prepared = images.map((image, index) => ({
+      bytes: image.bytes,
       photoId: `IMG-${String(index + 1).padStart(6, '0')}`,
-      local: validateCalibrationImage(bytes),
+      local: { format: image.format, sha256: image.sha256 },
     }));
     const refs: string[] = [];
     try {
@@ -362,7 +362,7 @@ export class CalibrationEngine {
           verified_at: this.clock(),
           // Operator-supplied bytes. This does not assert a camera original.
           source_kind: 'manual_import',
-        }));
+        }, prior == null ? { present: false } : undefined));
         refs.push(item.photoId);
       }
       if (!refsMatchImages(refs, images.length)) {
@@ -515,14 +515,16 @@ function visualCardFromQuote(
   };
 }
 
-function dedupeImages(images: readonly Buffer[]): Buffer[] {
+type CheckedImage = { bytes: Buffer; sha256: string; format: 'jpg' | 'png' | 'webp' };
+
+function dedupeImages(images: readonly Buffer[]): CheckedImage[] {
   const seen = new Set<string>();
-  const unique: Buffer[] = [];
+  const unique: CheckedImage[] = [];
   for (const bytes of images) {
-    const { sha256 } = validateCalibrationImage(bytes);
-    if (seen.has(sha256)) continue;
-    seen.add(sha256);
-    unique.push(bytes);
+    const local = validateCalibrationImage(bytes);
+    if (seen.has(local.sha256)) continue;
+    seen.add(local.sha256);
+    unique.push({ bytes, sha256: local.sha256, format: local.format });
   }
   return unique;
 }

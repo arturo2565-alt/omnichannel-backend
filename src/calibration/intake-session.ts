@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
 import { calibrationQueryAccess } from './calibration-access';
+import { bindCacheInvalidation } from './calibration-read-cache';
 import { confirmVehicleColor, type ColorFiles } from './color-annotation';
 import type { CalibrationPhotoStore } from './calibration-engine';
 import { importCalibrationCase, type CalibrationImportInput } from './calibration-import';
@@ -39,9 +40,14 @@ import { classifyPaintColor, type BaseColor, type PaintSystem } from './paint-cl
 import {
   applySemanticReading,
   compareIntakeReadings,
+  assistedSemanticReading,
   interpretSemanticProposal,
+  recallSemanticInterpretation,
+  rememberSemanticInterpretation,
+  semanticCacheKey,
   semanticModeOf,
   semanticUsage,
+  type SemanticReading,
   type SemanticView,
 } from './intake-semantic';
 
@@ -67,6 +73,19 @@ export type IntakeTimings = {
   writeMs: number;
   verifyMs: number;
   totalMs: number;
+  modelMs: number;
+  shaMs: number;
+  githubReadMs: number;
+  documentWriteMs: number;
+  indexWriteMs: number;
+  manifestWriteMs: number;
+  annotationMs: number;
+  approvalMs: number;
+  cloudinaryDownloadMs: number;
+  cacheInvalidationMs: number;
+  backendMs: number;
+  networkMs: number;
+  reusedPhotos: number;
 };
 
 export type IntakeCalls = { github: number; cloudinary: number; model: number };
@@ -122,7 +141,7 @@ export type PreparedIntake = {
   suggestion: ModelSuggestion | null;
   semantic: SemanticView | null;
   calls: IntakeCalls;
-  timings: Pick<IntakeTimings, 'extractMs' | 'validateMs' | 'privacyMs'>;
+  timings: Pick<IntakeTimings, 'extractMs' | 'validateMs' | 'privacyMs' | 'modelMs' | 'shaMs' | 'reusedPhotos'>;
 };
 
 export class IntakeAccessError extends Error {
@@ -149,13 +168,13 @@ export async function prepareHumanIntake(
 ): Promise<IntakePreview> {
   assertOwner(env, user);
   const started = Date.now();
-  const prepared = await composeIntake(env, body, deps);
+  const prepared = await composeIntake(env, body, { ...deps, actorId: user?.userId });
   const ready = prepared.draft.gaps.length === 0;
   return previewOf(prepared, {
     disposition: ready ? 'listo_para_revisar' : 'requiere_correccion',
     photoArchive: prepared.images.length > 0 || prepared.privacyWithheld > 0 ? 'pendiente' : 'sin_fotografias',
     severityApproval: 'no_aplica',
-    timings: { ...prepared.timings, uploadMs: 0, writeMs: 0, verifyMs: 0, totalMs: Date.now() - started },
+    timings: completeTimings({ ...prepared.timings, uploadMs: 0, writeMs: 0, verifyMs: 0, totalMs: Date.now() - started }),
     calls: prepared.calls,
   });
 }
@@ -179,7 +198,7 @@ export async function registerHumanIntake(
 ): Promise<IntakePreview> {
   assertOwner(env, user);
   const started = Date.now();
-  const prepared = await composeIntake(env, body, deps);
+  const prepared = await composeIntake(env, body, { ...deps, actorId: user?.userId });
   const validateStarted = Date.now();
   const token = reviewTokenOf(prepared.draft, prepared.photoShas);
   const reviewed = body.intakeReviewed === true && body.reviewToken === token && prepared.draft.gaps.length === 0;
@@ -191,25 +210,23 @@ export async function registerHumanIntake(
       disposition: 'requiere_correccion',
       photoArchive: prepared.images.length > 0 ? 'pendiente' : 'sin_fotografias',
       severityApproval: 'no_aplica',
-      timings: { ...prepared.timings, validateMs, uploadMs: 0, writeMs: 0, verifyMs: 0, totalMs: Date.now() - started },
+      timings: completeTimings({ ...prepared.timings, validateMs, uploadMs: 0, writeMs: 0, verifyMs: 0, totalMs: Date.now() - started }),
       calls: prepared.calls,
     });
   }
   const calls = { ...prepared.calls };
-  let uploadMs = 0;
-  let writeMs = 0;
+  const stages = emptyStages();
   const baseTransport = deps.transport ?? fetch;
   const transport = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-    const cloudinary = classifyIntakeHost(intakeRequestHref(input)) === 'cloudinary';
+    const href = intakeRequestHref(input);
+    const cloudinary = classifyIntakeHost(href) === 'cloudinary';
     if (cloudinary) calls.cloudinary += 1;
     else calls.github += 1;
     const mark = Date.now();
     try {
       return await baseTransport(input, init);
     } finally {
-      const elapsed = Date.now() - mark;
-      if (cloudinary) uploadMs += elapsed;
-      else writeMs += elapsed;
+      noteIntakeExchange(stages, href, init?.method, Date.now() - mark);
     }
   }) as typeof fetch;
   const photos = deps.photos
@@ -220,17 +237,21 @@ export async function registerHumanIntake(
         try {
           return await deps.photos!.store(input);
         } finally {
-          uploadMs += Date.now() - mark;
+          stages.uploadMs += Date.now() - mark;
         }
       },
     }
     : undefined;
   try {
-    const recorded = await writeIntake(env, user as AuthenticatedUser, prepared, { ...deps, transport, photos });
-    if (recorded.recordId && recorded.disposition !== 'requiere_correccion' && recorded.disposition !== 'error_recuperable') {
-      await persistInternalDamage(env, user as AuthenticatedUser, prepared.draft, internalChoice, recorded.recordId, deps.internalDamageFiles, transport);
-      await persistPaintClass(env, user as AuthenticatedUser, prepared.draft, paintChoice, recorded.recordId, deps.colorFiles, transport);
-    }
+    const measured = await bindCacheInvalidation(async () => {
+      const recorded = await writeIntake(env, user as AuthenticatedUser, prepared, { ...deps, transport, photos });
+      if (recorded.recordId && recorded.disposition !== 'requiere_correccion' && recorded.disposition !== 'error_recuperable') {
+        await persistInternalDamage(env, user as AuthenticatedUser, prepared.draft, internalChoice, recorded.recordId, deps.internalDamageFiles, transport);
+        await persistPaintClass(env, user as AuthenticatedUser, prepared.draft, paintChoice, recorded.recordId, deps.colorFiles, transport);
+      }
+      return recorded;
+    });
+    const recorded = measured.result;
     return previewOf(prepared, {
       disposition: recorded.disposition,
       recordId: recorded.recordId,
@@ -239,7 +260,14 @@ export async function registerHumanIntake(
       colorRecord: recorded.colorRecord,
       cause: recorded.cause,
       pendingNote: recorded.pendingNote,
-      timings: { ...prepared.timings, validateMs, uploadMs, writeMs, verifyMs: recorded.verifyMs, totalMs: Date.now() - started },
+      timings: completeTimings({
+        ...prepared.timings,
+        validateMs,
+        ...stages,
+        cacheInvalidationMs: measured.cacheInvalidationMs,
+        verifyMs: recorded.verifyMs,
+        totalMs: Date.now() - started,
+      }),
       calls,
     });
   } catch {
@@ -247,7 +275,13 @@ export async function registerHumanIntake(
       disposition: 'error_recuperable',
       photoArchive: 'pendiente',
       severityApproval: 'propuesto',
-      timings: { ...prepared.timings, validateMs, uploadMs, writeMs, verifyMs: 0, totalMs: Date.now() - started },
+      timings: completeTimings({
+        ...prepared.timings,
+        validateMs,
+        ...stages,
+        verifyMs: 0,
+        totalMs: Date.now() - started,
+      }),
       calls,
     });
   }
@@ -256,30 +290,17 @@ export async function registerHumanIntake(
 export async function composeIntake(
   env: NodeJS.ProcessEnv,
   body: IntakeBody,
-  deps: { model?: (text: string) => Promise<unknown> } = {},
+  deps: { model?: (text: string) => Promise<unknown>; actorId?: string } = {},
 ): Promise<PreparedIntake> {
   if (isAgentIntake(body) || isAgentIntake(body.corrections)) throw new IntakeAccessError('rejected');
   const text = typeof body.text === 'string' ? body.text.trim() : '';
   if (!text || text.length > TEXT_LIMIT) throw new IntakeAccessError('invalid');
-  const images = decodePhotos(body.photos);
-  let validateMs = 0;
-  let privacyMs = 0;
-  let withheld = 0;
-  const shas: string[] = [];
-  for (const bytes of images) {
-    const validateStarted = Date.now();
-    try {
-      const checked = validateCalibrationImage(bytes);
-      validateMs += Date.now() - validateStarted;
-      shas.push(checked.sha256);
-      const privacyStarted = Date.now();
-      if (imageContainsPersonalMetadata(bytes)) withheld += 1;
-      privacyMs += Date.now() - privacyStarted;
-    } catch {
-      validateMs += Date.now() - validateStarted;
-      withheld += 1;
-    }
-  }
+  const photos = readPhotos(body.photos, deps.actorId);
+  const images = photos.images;
+  const validateMs = photos.validateMs;
+  const privacyMs = photos.privacyMs;
+  const withheld = photos.withheld;
+  const shas = photos.shas;
   const extractStarted = Date.now();
   const extracted = extractHumanIntake(text, images.length, shas.join(','));
   let draft = applyIntakeCorrections(extracted, readIntakeCorrections(body.corrections));
@@ -287,35 +308,45 @@ export async function composeIntake(
   let suggestion: ModelSuggestion | null = null;
   let semantic: SemanticView | null = null;
   let model = 0;
+  let modelMs = 0;
   const semanticMode = semanticModeOf(env);
   const baseline = draft;
   if (semanticMode && deps.model && !draft.gaps.includes('dato_personal')) {
-    model = 1;
     const startedModel = Date.now();
+    const cacheKey = deps.actorId
+      ? semanticCacheKey({ actorId: deps.actorId, text, reviewToken: reviewTokenOf(baseline, shas) })
+      : null;
+    const cached = cacheKey ? recallSemanticInterpretation(cacheKey) : null;
     try {
-      const proposed = await deps.model(text);
+      const proposed = cached ?? await deps.model(text);
+      if (!cached && cacheKey) rememberSemanticInterpretation(cacheKey, proposed);
+      if (!cached) model = 1;
       const usage = semanticUsage(proposed);
       const reading = interpretSemanticProposal(proposed, text);
-      const latencyMs = usage.latencyMs ?? (Date.now() - startedModel);
+      if (!cached) modelMs = Date.now() - startedModel;
+      const latencyMs = cached ? 0 : usage.latencyMs ?? modelMs;
       if (!reading.accepted) {
-        semantic = semanticView('recovered', false, latencyMs, usage, reading, null);
+        semantic = semanticView('recovered', false, latencyMs, usage, reading, null, Boolean(cached));
       } else if (semanticMode === 'primary') {
         draft = applySemanticReading(draft, reading, images.length);
-        semantic = semanticView('primary', true, latencyMs, usage, reading, compareIntakeReadings(baseline, reading));
+        semantic = semanticView('primary', true, latencyMs, usage, reading, compareIntakeReadings(baseline, reading), Boolean(cached));
       } else {
-        semantic = semanticView('evaluate', false, latencyMs, usage, reading, compareIntakeReadings(baseline, reading));
+        semantic = semanticView('evaluate', false, latencyMs, usage, reading, compareIntakeReadings(baseline, reading), Boolean(cached));
       }
     } catch {
+      modelMs = Date.now() - startedModel;
       semantic = {
         mode: 'recovered',
         applied: false,
-        latencyMs: Date.now() - startedModel,
+        cached: false,
+        latencyMs: modelMs,
         inputTokens: null,
         outputTokens: null,
         inferences: [],
         ambiguities: [],
         notes: ['El intérprete no respondió. Se conservó la lectura determinista.'],
         comparison: null,
+        assisted: null,
       };
     }
   }
@@ -324,7 +355,9 @@ export async function composeIntake(
     && !draft.gaps.some((gap) => gap === 'pieza_ambigua' || gap === 'tratamiento_incompatible' || gap === 'precio_no_entero' || gap === 'dato_personal');
   if (unresolved && String(env.CALIBRATION_INTAKE_MODEL ?? '') === 'on' && deps.model) {
     model = 1;
+    const modelStarted = Date.now();
     const proposed = await deps.model(text);
+    modelMs += Date.now() - modelStarted;
     suggestion = readModelSuggestion(proposed);
     draft = applyGroundedExtraction(draft, readGroundedExtraction(proposed, text));
   }
@@ -336,7 +369,7 @@ export async function composeIntake(
     suggestion,
     semantic,
     calls: { github: 0, cloudinary: 0, model },
-    timings: { extractMs, validateMs, privacyMs },
+    timings: { extractMs, validateMs, privacyMs, modelMs, shaMs: photos.shaMs, reusedPhotos: photos.reusedPhotos },
   };
 }
 
@@ -692,12 +725,14 @@ function semanticView(
   applied: boolean,
   latencyMs: number | null,
   usage: { inputTokens: number | null; outputTokens: number | null },
-  reading: { inferences: SemanticView['inferences']; ambiguities: string[]; notes: string[] },
+  reading: SemanticReading,
   comparison: SemanticView['comparison'],
+  cached: boolean,
 ): SemanticView {
   return {
     mode,
     applied,
+    cached,
     latencyMs,
     inputTokens: usage.inputTokens,
     outputTokens: usage.outputTokens,
@@ -707,6 +742,7 @@ function semanticView(
       ? ['La respuesta del intérprete no cumple el contrato. Se conservó la lectura determinista.']
       : reading.notes,
     comparison,
+    assisted: assistedSemanticReading(reading),
   };
 }
 
@@ -866,17 +902,215 @@ function intakeRequestHref(input: Parameters<typeof fetch>[0]): string {
   return input.url;
 }
 
-function decodePhotos(value: unknown): Buffer[] {
-  if (value == null) return [];
+const PHOTO_HOLD_TTL_MS = 10 * 60 * 1000;
+const PHOTO_HOLD_MAX = 24;
+const PHOTO_HOLD_MAX_BYTES = 20 * 1024 * 1024;
+const PHOTO_SHA = /^[a-f0-9]{64}$/;
+
+type HeldPhoto = { at: number; bytes: Buffer; sha256: string; personal: boolean };
+
+const photoHold = new Map<string, HeldPhoto>();
+let photoHoldBytes = 0;
+
+export function clearPreparedPhotoCache(): void {
+  photoHold.clear();
+  photoHoldBytes = 0;
+}
+
+export function forgetExpiredPreparedPhotos(now: number): number {
+  let dropped = 0;
+  for (const [key, held] of photoHold) {
+    if (now - held.at <= PHOTO_HOLD_TTL_MS) continue;
+    photoHold.delete(key);
+    photoHoldBytes -= held.bytes.length;
+    dropped += 1;
+  }
+  return dropped;
+}
+
+function photoHoldKey(actorId: string, sha: string): string {
+  return `${actorId}\n${sha}`;
+}
+
+function digestBytes(bytes: Buffer): { sha256: string; shaMs: number } {
+  const started = Date.now();
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  return { sha256, shaMs: Math.max(0, Date.now() - started) };
+}
+
+function rememberPhoto(actorId: string, held: HeldPhoto): void {
+  const key = photoHoldKey(actorId, held.sha256);
+  const previous = photoHold.get(key);
+  if (previous) {
+    photoHold.delete(key);
+    photoHoldBytes -= previous.bytes.length;
+  }
+  while ((photoHold.size >= PHOTO_HOLD_MAX || photoHoldBytes + held.bytes.length > PHOTO_HOLD_MAX_BYTES) && photoHold.size > 0) {
+    const oldest = photoHold.keys().next().value;
+    if (!oldest) break;
+    const dropped = photoHold.get(oldest);
+    photoHold.delete(oldest);
+    if (dropped) photoHoldBytes -= dropped.bytes.length;
+  }
+  if (held.bytes.length > PHOTO_HOLD_MAX_BYTES) return;
+  photoHold.set(key, held);
+  photoHoldBytes += held.bytes.length;
+}
+
+function recallPhoto(actorId: string, claimed: string, now = Date.now()): { held: HeldPhoto; shaMs: number } | null {
+  const key = photoHoldKey(actorId, claimed);
+  const stored = photoHold.get(key);
+  if (!stored) return null;
+  if (now - stored.at > PHOTO_HOLD_TTL_MS) {
+    photoHold.delete(key);
+    photoHoldBytes -= stored.bytes.length;
+    return null;
+  }
+  const checked = digestBytes(stored.bytes);
+  if (checked.sha256 !== claimed || checked.sha256 !== stored.sha256) {
+    photoHold.delete(key);
+    photoHoldBytes -= stored.bytes.length;
+    return null;
+  }
+  return { held: stored, shaMs: checked.shaMs };
+}
+
+function readPhotos(value: unknown, actorId: string | undefined): {
+  images: Buffer[];
+  shas: string[];
+  withheld: number;
+  validateMs: number;
+  privacyMs: number;
+  shaMs: number;
+  reusedPhotos: number;
+} {
+  const empty = { images: [] as Buffer[], shas: [] as string[], withheld: 0, validateMs: 0, privacyMs: 0, shaMs: 0, reusedPhotos: 0 };
+  if (value == null) return empty;
   if (!Array.isArray(value) || value.length > PHOTO_LIMIT) throw new IntakeAccessError('invalid');
-  return value.map((item) => {
+  const images: Buffer[] = [];
+  const shas: string[] = [];
+  let withheld = 0;
+  let validateMs = 0;
+  let privacyMs = 0;
+  let shaMs = 0;
+  let reusedPhotos = 0;
+  for (const item of value) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw new IntakeAccessError('invalid');
-    const data = (item as { dataBase64?: unknown }).dataBase64;
-    if (typeof data !== 'string' || data.length < 8) throw new IntakeAccessError('invalid');
-    const bytes = Buffer.from(data, 'base64');
+    const record = item as { dataBase64?: unknown; sha256?: unknown };
+    const claimed = typeof record.sha256 === 'string' && PHOTO_SHA.test(record.sha256) ? record.sha256 : null;
+    if (typeof record.dataBase64 !== 'string') {
+      if (!claimed || !actorId) throw new IntakeAccessError('invalid');
+      const hit = recallPhoto(actorId, claimed);
+      if (!hit) throw new IntakeAccessError('invalid');
+      shaMs += hit.shaMs;
+      reusedPhotos += 1;
+      images.push(hit.held.bytes);
+      shas.push(claimed);
+      if (hit.held.personal) withheld += 1;
+      continue;
+    }
+    if (record.dataBase64.length < 8) throw new IntakeAccessError('invalid');
+    const bytes = Buffer.from(record.dataBase64, 'base64');
     if (bytes.length < 8 || bytes.length > PHOTO_BYTES) throw new IntakeAccessError('invalid');
-    return bytes;
-  });
+    const validateStarted = Date.now();
+    try {
+      const hashed = digestBytes(bytes);
+      shaMs += hashed.shaMs;
+      if (claimed && claimed !== hashed.sha256) throw new IntakeAccessError('invalid');
+      const held = actorId ? recallPhoto(actorId, hashed.sha256) : null;
+      if (held && held.held.bytes.length === bytes.length) {
+        shaMs += held.shaMs;
+        reusedPhotos += 1;
+        images.push(bytes);
+        shas.push(hashed.sha256);
+        if (held.held.personal) withheld += 1;
+        continue;
+      }
+      const checked = validateCalibrationImage(bytes);
+      validateMs += Date.now() - validateStarted;
+      const privacyStarted = Date.now();
+      const personal = imageContainsPersonalMetadata(bytes);
+      privacyMs += Date.now() - privacyStarted;
+      if (actorId) rememberPhoto(actorId, { at: Date.now(), bytes, sha256: checked.sha256, personal });
+      images.push(bytes);
+      shas.push(checked.sha256);
+      if (personal) withheld += 1;
+    } catch (err) {
+      if (err instanceof IntakeAccessError) throw err;
+      validateMs += Date.now() - validateStarted;
+      withheld += 1;
+      images.push(bytes);
+    }
+  }
+  return { images, shas, withheld, validateMs, privacyMs, shaMs, reusedPhotos };
+}
+
+type IntakeStages = {
+  uploadMs: number;
+  writeMs: number;
+  githubReadMs: number;
+  documentWriteMs: number;
+  indexWriteMs: number;
+  manifestWriteMs: number;
+  annotationMs: number;
+  cloudinaryDownloadMs: number;
+};
+
+function emptyStages(): IntakeStages {
+  return {
+    uploadMs: 0,
+    writeMs: 0,
+    githubReadMs: 0,
+    documentWriteMs: 0,
+    indexWriteMs: 0,
+    manifestWriteMs: 0,
+    annotationMs: 0,
+    cloudinaryDownloadMs: 0,
+  };
+}
+
+function noteIntakeExchange(stages: IntakeStages, href: string, method: string | undefined, elapsed: number): void {
+  if (classifyIntakeHost(href) === 'cloudinary') {
+    stages.uploadMs += elapsed;
+    if ((method ?? 'GET').toUpperCase() === 'GET') stages.cloudinaryDownloadMs += elapsed;
+    return;
+  }
+  stages.writeMs += elapsed;
+  const verb = (method ?? 'GET').toUpperCase();
+  if (verb !== 'PUT') {
+    stages.githubReadMs += elapsed;
+    return;
+  }
+  if (href.includes('/data/photos/')) stages.manifestWriteMs += elapsed;
+  else if (href.includes('/annotations/')) stages.annotationMs += elapsed;
+  else if (href.includes('index.json') || href.includes('/data/presentation/')) stages.indexWriteMs += elapsed;
+  else stages.documentWriteMs += elapsed;
+}
+
+function completeTimings(partial: Pick<IntakeTimings, 'extractMs' | 'validateMs' | 'privacyMs' | 'uploadMs' | 'writeMs' | 'verifyMs' | 'totalMs'> & Partial<IntakeTimings>): IntakeTimings {
+  const networkMs = partial.uploadMs + partial.writeMs;
+  return {
+    modelMs: partial.modelMs ?? 0,
+    shaMs: partial.shaMs ?? 0,
+    githubReadMs: partial.githubReadMs ?? 0,
+    documentWriteMs: partial.documentWriteMs ?? 0,
+    indexWriteMs: partial.indexWriteMs ?? 0,
+    manifestWriteMs: partial.manifestWriteMs ?? 0,
+    annotationMs: partial.annotationMs ?? 0,
+    cloudinaryDownloadMs: partial.cloudinaryDownloadMs ?? 0,
+    cacheInvalidationMs: partial.cacheInvalidationMs ?? 0,
+    reusedPhotos: partial.reusedPhotos ?? 0,
+    extractMs: partial.extractMs,
+    validateMs: partial.validateMs,
+    privacyMs: partial.privacyMs,
+    uploadMs: partial.uploadMs,
+    writeMs: partial.writeMs,
+    verifyMs: partial.verifyMs,
+    totalMs: partial.totalMs,
+    approvalMs: partial.approvalMs ?? partial.verifyMs,
+    networkMs: partial.networkMs ?? networkMs,
+    backendMs: partial.backendMs ?? Math.max(0, partial.totalMs - networkMs),
+  };
 }
 
 function previewOf(

@@ -504,7 +504,7 @@ export async function importCalibrationCase(
         && calibrationObservationFingerprint(stored) === calibrationObservationFingerprint(prepared.quote);
       if (!sameQuote) return halted('conflict', writer, protectedBefore, realCaseCountBefore);
       if (stored.photo_archive_status === 'archived_private') {
-        if (await sameCompleteObservation(writer, existingId, prepared)) {
+        if (await sameCompleteObservation(writer, existingId, prepared, stored)) {
           const finished = await finish(writer, protectedBefore, realCaseCountBefore, {
             status: 'already_exists',
             caseId: existingId,
@@ -593,8 +593,9 @@ async function sameCompleteObservation(
   writer: CalibrationRecordWriter,
   caseId: string,
   prepared: ReturnType<typeof prepareCalibrationImport>,
+  alreadyRead?: Record<string, unknown> | null,
 ): Promise<boolean> {
-  const stored = await writer.readCase(caseId);
+  const stored = alreadyRead === undefined ? await writer.readCase(caseId) : alreadyRead;
   if (!stored || calibrationObservationFingerprint(stored) !== calibrationObservationFingerprint(prepared.quote)) return false;
   const refs = Array.isArray(stored.photo_refs) ? stored.photo_refs : [];
   const expected = photoIds(prepared.images.length);
@@ -663,7 +664,7 @@ async function finish(
       privacy: { state: 'pending', withheld: prepared.privacy.withheld, anonymizedCopy: 'offered' },
     };
   }
-  const complete = realCaseId(recorded.caseId) && await sameCompleteObservation(writer, recorded.caseId, prepared);
+  const complete = realCaseId(recorded.caseId) && await sameCompleteObservation(writer, recorded.caseId, prepared, stored);
   const base: ImportReport = {
     service: 'calibration-import',
     result: complete && protectedCaseUnchanged ? 'ok' : 'error',
@@ -801,11 +802,11 @@ function protectingWriter(writer: CalibrationGithubWriter): CalibrationRecordWri
       return writer.reconcile(caseId);
     },
     readPhotoManifest: (caseId, photoId) => writer.readPhotoManifest(caseId, photoId),
-    async saveVerifiedPhoto(document) {
+    async saveVerifiedPhoto(document, observed) {
       if (historicalCase(document.case_id)) {
         throw new CalibrationConflictError('Real import selected a protected case');
       }
-      return writer.saveVerifiedPhoto(document);
+      return writer.saveVerifiedPhoto(document, observed);
     },
     async updateVerifiedPhotos(input) {
       if (historicalCase(input.caseId)) {
