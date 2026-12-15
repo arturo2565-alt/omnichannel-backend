@@ -1,7 +1,7 @@
 import { extractHumanIntake } from './intake-extract';
 import { prepareHumanIntake } from './intake-session';
 import { intakeSemanticCaller } from './intake-semantic-client';
-import { applySemanticReading, interpretSemanticProposal } from './intake-semantic';
+import { applySemanticReading, clearSemanticInterpretationCache, interpretSemanticProposal, recallSemanticInterpretation, rememberSemanticInterpretation, semanticCacheKey, semanticModelInput } from './intake-semantic';
 
 const CRETA = [
   'creta 2022 gris bicapa',
@@ -61,7 +61,32 @@ function line(
   return { part, scope, treatment, charge, severity, viability, priceMxn, customerSupplied, evidence };
 }
 
+const FIAT = [
+  'Fiat Uno 2020 rojo',
+  '',
+  'Reparación y pintura:',
+  '- Puerta trasera derecha: $3,800',
+  '- Estribo lateral derecho: $1,900',
+  '',
+  'TOTAL ESTIMADO: $5,700 MXN',
+].join('\n');
+
+function fiatProposal() {
+  return {
+    vehicle: { declared: { make: 'Fiat', model: 'Uno', year: 2020 }, inferred: null },
+    color: { exterior: 'rojo', paintSystem: null, evidence: 'Fiat Uno 2020 rojo' },
+    lines: [
+      line('Puerta trasera derecha', null, 'repair_paint', 'work', null, null, 3800, false, 'Puerta trasera derecha: $3,800'),
+      line('Estribo lateral derecho', null, 'repair_paint', 'work', null, null, 1900, false, 'Estribo lateral derecho: $1,900'),
+    ],
+    conditions: [],
+    ambiguities: [],
+  };
+}
+
 describe('intérprete semántico', () => {
+  beforeEach(() => clearSemanticInterpretationCache());
+
   it('acepta la Creta como lectura validada y deja Hyundai como inferencia', () => {
     const reading = interpretSemanticProposal(proposal(), CRETA);
     expect(reading.accepted).toBe(true);
@@ -234,6 +259,68 @@ describe('intérprete semántico', () => {
     expect(recovered.semantic?.applied).toBe(false);
     expect(recovered.lines).toEqual(extractHumanIntake(CRETA, 0, '').lines);
     expect(recovered.semantic?.notes[0]).toMatch(/lectura determinista/);
+  });
+
+  it('lee el Fiat Uno como declaración humana y no lo agrega al catálogo', async () => {
+    const deterministic = extractHumanIntake(FIAT, 0, '');
+    expect(deterministic.vehicle.make).toBeNull();
+    const reading = interpretSemanticProposal(fiatProposal(), FIAT);
+    expect(reading.complete).toBe(true);
+    expect(reading.vehicle).toEqual({ make: 'Fiat', model: 'Uno', year: 2020, variant: null });
+    expect(reading.inferences).toEqual([]);
+    expect(reading.colors).toMatchObject({ exterior: 'rojo', exteriorSource: 'human_declaration', paintSystem: null });
+    expect(reading.lines.map((item) => [item.part, item.treatment, item.priceMxn, item.severity, item.severitySource])).toEqual([
+      ['Puerta trasera derecha', 'repair_paint', 3800, null, null],
+      ['Estribo lateral derecho', 'repair_paint', 1900, null, null],
+    ]);
+    expect(reading.declaredTotal).toBe(5700);
+    const draft = applySemanticReading(deterministic, reading, 0);
+    expect(draft.vehicle.make).toBe('Fiat');
+    expect(draft.totalMxn).toBe(5700);
+    expect(draft.totalSource).toBe('human_declaration');
+    const prepared = await prepareHumanIntake(env('evaluate'), owner, { text: FIAT }, { model: async () => fiatProposal() });
+    expect(prepared.semantic?.applied).toBe(false);
+    expect(prepared.semantic?.mode).toBe('evaluate');
+    expect(prepared.vehicle.make).toBeNull();
+    expect(prepared.semantic?.assisted).toMatchObject({
+      make: 'Fiat',
+      makeSource: 'human_declaration',
+      model: 'Uno',
+      year: 2020,
+      exterior: 'rojo',
+      paintSystem: null,
+      declaredTotal: 5700,
+    });
+    expect(prepared.lines).toEqual(deterministic.lines);
+  });
+
+  it('no repite el modelo para el mismo texto y la misma sesión', async () => {
+    let calls = 0;
+    const model = async (text: string) => {
+      calls += 1;
+      expect(text).toBe(FIAT);
+      expect(text).not.toMatch(/data:image|https?:\/\//);
+      return fiatProposal();
+    };
+    const first = await prepareHumanIntake(env('evaluate'), owner, { text: FIAT }, { model });
+    const second = await prepareHumanIntake(env('evaluate'), owner, { text: FIAT }, { model });
+    expect(calls).toBe(1);
+    expect(second.semantic?.cached).toBe(true);
+    expect(second.externalCalls.model).toBe(0);
+    expect(second.semantic?.assisted?.make).toBe(first.semantic?.assisted?.make);
+    const other = { ...owner, userId: 'owner-2' };
+    await prepareHumanIntake(env('evaluate'), other, { text: FIAT }, { model });
+    expect(calls).toBe(2);
+    await prepareHumanIntake(env('evaluate'), owner, { text: `${FIAT}\nNota de taller.` }, { model });
+    expect(calls).toBe(3);
+    expect(semanticCacheKey({ actorId: 'owner-1', text: FIAT, reviewToken: 'a' })).not.toBe(
+      semanticCacheKey({ actorId: 'owner-2', text: FIAT, reviewToken: 'a' }),
+    );
+    expect(semanticModelInput(`Fiat Uno ${'https://private.example/photo'} data:image/png;base64,AAAA`)).toBe('Fiat Uno  ');
+    const key = semanticCacheKey({ actorId: owner.userId, text: FIAT, reviewToken: 'revision' });
+    rememberSemanticInterpretation(key, fiatProposal(), 1_000);
+    expect(recallSemanticInterpretation(key, 1_000 + 10 * 60 * 1000)).toBeTruthy();
+    expect(recallSemanticInterpretation(key, 1_000 + 10 * 60 * 1000 + 1)).toBeNull();
   });
 
   it('no llama a producción y el sandbox apagado no sale a la red', async () => {

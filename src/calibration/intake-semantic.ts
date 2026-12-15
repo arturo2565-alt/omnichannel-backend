@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isCatalogPart, type IntakeDraft, type IntakeLine, type IntakeSeverity, type IntakeTreatment, type IntakeViability } from './intake-extract';
 import { classifyPaintColor, explicitFinishToken, explicitPaintSystem, type PaintSystem } from './paint-class';
 
@@ -56,6 +57,10 @@ export const SEMANTIC_INSTRUCTION = [
   'Si el cliente aporta la pieza, customerSupplied es true y no agregues un precio de compra.',
   'paintSystem solo si el texto nombra el proceso: bicapa, tricapa, mate o satinado.',
   'La marca que no esté escrita va en inferred, nunca en declared.',
+  'Si la marca, el modelo o el año están escritos, van en declared aunque no los conozcas.',
+  'Un encabezado de tratamiento cubre las partidas que lo siguen hasta el próximo encabezado.',
+  'Conserva la ortografía de la pieza. No la corrijas hacia un catálogo.',
+  'Si la severidad o la viabilidad no están escritas, déjalas en null.',
 ].join('\n');
 
 export type SemanticInference = {
@@ -74,9 +79,31 @@ export type SemanticComparison = {
   groupedTreatments: number;
 };
 
+export const SEMANTIC_INTERPRETER_VERSION = 'cal-050b';
+export const SEMANTIC_SCHEMA_VERSION = 'intake-semantic-v1';
+
+export type SemanticAssistedLine = {
+  part: string;
+  treatment: IntakeTreatment;
+  priceMxn: number;
+  severity: IntakeSeverity | null;
+};
+
+export type SemanticAssisted = {
+  make: string | null;
+  makeSource: 'human_declaration' | 'catalog_inference' | null;
+  model: string | null;
+  year: number | null;
+  exterior: string | null;
+  paintSystem: PaintSystem | null;
+  declaredTotal: number | null;
+  lines: SemanticAssistedLine[];
+};
+
 export type SemanticView = {
   mode: 'evaluate' | 'primary' | 'recovered';
   applied: boolean;
+  cached: boolean;
   latencyMs: number | null;
   inputTokens: number | null;
   outputTokens: number | null;
@@ -84,6 +111,7 @@ export type SemanticView = {
   ambiguities: string[];
   notes: string[];
   comparison: SemanticComparison | null;
+  assisted: SemanticAssisted | null;
 };
 
 export type SemanticReading = {
@@ -103,6 +131,44 @@ export type SemanticReading = {
   groupedTreatments: number;
   declaredTotal: number | null;
 };
+
+const interpretationCache = new Map<string, { at: number; value: unknown }>();
+const INTERPRETATION_TTL_MS = 10 * 60 * 1000;
+
+export function semanticCacheKey(input: { actorId: string; text: string; reviewToken: string }): string {
+  return createHash('sha256').update([
+    input.actorId,
+    SEMANTIC_INTERPRETER_VERSION,
+    SEMANTIC_SCHEMA_VERSION,
+    input.reviewToken,
+    input.text,
+  ].join('\n')).digest('hex');
+}
+
+export function recallSemanticInterpretation(key: string, now = Date.now()): unknown | null {
+  const stored = interpretationCache.get(key);
+  if (!stored) return null;
+  if (now - stored.at > INTERPRETATION_TTL_MS) {
+    interpretationCache.delete(key);
+    return null;
+  }
+  return stored.value;
+}
+
+export function rememberSemanticInterpretation(key: string, value: unknown, now = Date.now()): void {
+  interpretationCache.set(key, { at: now, value });
+}
+
+export function clearSemanticInterpretationCache(): void {
+  interpretationCache.clear();
+}
+
+export function semanticModelInput(text: string): string {
+  return text
+    .replace(/data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=]+/gi, '')
+    .replace(/https?:\/\/\S+/gi, '')
+    .slice(0, 8000);
+}
 
 export function semanticModeOf(env: NodeJS.ProcessEnv): 'evaluate' | 'primary' | null {
   if (env.CALIBRATION_INTAKE_SEMANTIC === 'primary') return 'primary';
@@ -212,6 +278,26 @@ export function interpretSemanticProposal(value: unknown, source: string): Seman
     groupedTreatments: grouped,
     declaredTotal: money.conflict ? null : money.declared,
     complete: gaps.length === 0 && omitted === 0 && extra === 0,
+  };
+}
+
+export function assistedSemanticReading(reading: SemanticReading): SemanticAssisted | null {
+  if (!reading.accepted) return null;
+  const inference = reading.inferences[0];
+  return {
+    make: reading.vehicle.make,
+    makeSource: reading.vehicle.make ? 'human_declaration' : inference?.provenance === 'catalog_inference' ? 'catalog_inference' : null,
+    model: reading.vehicle.model,
+    year: reading.vehicle.year,
+    exterior: reading.colors.exterior,
+    paintSystem: reading.colors.paintSystem,
+    declaredTotal: reading.declaredTotal,
+    lines: reading.lines.map((line) => ({
+      part: line.part,
+      treatment: line.treatment,
+      priceMxn: line.priceMxn,
+      severity: line.severity,
+    })),
   };
 }
 

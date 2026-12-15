@@ -1,7 +1,7 @@
 import { resolveOpenAiModel } from '../chat/openai-model-config';
 import { createOpenAiClient } from '../config/staging-openai';
 import { isStagingRuntime } from '../config/staging-guard';
-import { SEMANTIC_INSTRUCTION, semanticModeOf } from './intake-semantic';
+import { SEMANTIC_INSTRUCTION, semanticModeOf, semanticModelInput } from './intake-semantic';
 
 /**
  * Llamada de staging al extractor rápido ya configurado.
@@ -24,7 +24,7 @@ export async function requestIntakeInterpretation(env: NodeJS.ProcessEnv, text: 
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: SEMANTIC_INSTRUCTION },
-        { role: 'user', content: text.slice(0, 8000) },
+        { role: 'user', content: semanticModelInput(text) },
       ],
     }, { timeout: 20_000 });
     const content = completion.choices[0]?.message?.content ?? '';
