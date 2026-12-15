@@ -9,6 +9,8 @@ import {
   Param,
   Query,
   ServiceUnavailableException,
+  Module,
+  type OnModuleInit,
   StreamableFile,
   UseGuards,
 } from '@nestjs/common';
@@ -16,7 +18,6 @@ import { AuthModule } from '../auth/auth.module';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import type { AuthenticatedUser } from '../auth/interfaces/jwt-payload.interface';
-import { Module } from '@nestjs/common';
 import {
   CalibrationQueryError,
   calibrationQueryAccess,
@@ -36,10 +37,12 @@ import {
   type QueryList,
 } from './calibration-query';
 import { liveCalibrationArchive } from './calibration-query-source';
+import { registerFreshnessInvalidator } from './calibration-read-cache';
 import { measureCalibrationRead, publicCalibrationSpan } from './calibration-read-meter';
 import type { CentroRequest } from './relational/calibration-api-equivalence';
 import { resolveCalibrationStores } from './relational/calibration-relational';
-import { finishCalibrationRead, observeServedCalibrationShadow, openCertifiedPostgresArchive, skippedShadowReport } from './relational/calibration-shadow';
+import { invalidateReadFreshness } from './relational/calibration-read-freshness';
+import { finishCalibrationRead, observeServedCalibrationShadow, openPrivateCalibrationRead, skippedShadowReport } from './relational/calibration-shadow';
 
 export class CalibrationQueryService {
   constructor(private readonly archive?: CalibrationArchive) {}
@@ -172,17 +175,21 @@ export class CalibrationQueryController {
       const stores = resolveCalibrationStores(process.env);
       if (stores.read === 'postgres') {
         const measured = await measureCalibrationRead(async () => {
-          const archive = await openCertifiedPostgresArchive(process.env);
-          return work(archive);
+          const selected = await openPrivateCalibrationRead(process.env);
+          if (selected.serve === 'github') {
+            return { store: 'github' as const, reason: selected.reason, body: await work(this.archive.open(process.env)) };
+          }
+          return { store: 'postgres' as const, reason: selected.reason, body: await work(selected.archive) };
         });
         this.logger.log(JSON.stringify({
           event: 'calibration_read',
           endpoint,
-          store: 'postgres',
+          store: measured.result.store,
+          reason: measured.result.reason,
           totalMs: Date.now() - started,
           ...publicCalibrationSpan(measured.span),
         }));
-        return measured.result;
+        return measured.result.body;
       }
       const measured = await measureCalibrationRead(() => work(this.archive.open(process.env)));
       const finished = await finishCalibrationRead(process.env, measured.result, () => (
@@ -232,4 +239,8 @@ export class CalibrationQueryController {
   controllers: [CalibrationQueryController],
   providers: [CalibrationQueryService],
 })
-export class CalibrationQueryModule {}
+export class CalibrationQueryModule implements OnModuleInit {
+  onModuleInit(): void {
+    registerFreshnessInvalidator((writer) => invalidateReadFreshness(process.env, writer));
+  }
+}

@@ -325,7 +325,7 @@ export class CalibrationGithubWriter {
     try {
       const response = await this.request<GithubWrite>('PUT', path, payload);
       if (!response?.commit?.sha) throw new CalibrationWriteError('Missing commit receipt');
-      clearCalibrationReadCache();
+      clearCalibrationReadCache('ingestor');
       return response.commit.sha;
     } catch (err) {
       if (!sha && err instanceof CalibrationWriteError && err.kind === 'occupied') {

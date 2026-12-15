@@ -309,7 +309,7 @@ export class CalibrationProbeWriter {
       const response = await this.request<GithubWrite>('PUT', pathname, payload);
       const receipt = response?.content?.sha ?? response?.commit?.sha;
       if (!receipt) throw new CalibrationWriteError('Missing commit receipt');
-      clearCalibrationReadCache();
+      clearCalibrationReadCache('probe');
       return receipt;
     } catch (err) {
       if (!sha && err instanceof CalibrationWriteError && err.kind === 'occupied') {

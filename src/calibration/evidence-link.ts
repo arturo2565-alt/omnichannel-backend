@@ -369,7 +369,7 @@ export class EvidenceGithub implements EvidenceFiles {
     }
     const payload = await response.json() as { commit?: { sha?: string } };
     if (!payload.commit?.sha) throw new CalibrationWriteError('Missing commit receipt');
-    clearCalibrationReadCache();
+    clearCalibrationReadCache('evidence');
     return payload.commit.sha;
   }
 

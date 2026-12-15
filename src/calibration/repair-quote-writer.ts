@@ -465,7 +465,7 @@ export class RepairGithubWriter implements RepairArchive {
       const response = await this.request<GithubWrite>('PUT', path, payload);
       if (!response?.commit?.sha)
         throw new CalibrationWriteError('Missing commit receipt');
-      clearCalibrationReadCache();
+      clearCalibrationReadCache('repair_index');
       return response.commit.sha;
     } catch (err) {
       if (

@@ -343,7 +343,7 @@ export class PaintScopeGithub implements PaintScopeFiles {
     if (!response.ok) throw new PaintScopeError('rejected');
     const payload = await response.json() as { commit?: { sha?: string } };
     if (!payload.commit?.sha) throw new PaintScopeError('rejected');
-    clearCalibrationReadCache();
+    clearCalibrationReadCache('paint_scope');
     return payload.commit.sha;
   }
 

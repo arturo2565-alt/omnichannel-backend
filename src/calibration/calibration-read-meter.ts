@@ -26,6 +26,7 @@ export type CalibrationReadSpan = {
   postgresCoverageMs: number;
   postgresSnapshotMs: number;
   postgresSqlMs: number;
+  freshnessMs: number;
   githubOpenAt: number | null;
 };
 
@@ -55,6 +56,7 @@ export function emptyCalibrationSpan(): CalibrationReadSpan {
     postgresCoverageMs: 0,
     postgresSnapshotMs: 0,
     postgresSqlMs: 0,
+    freshnessMs: 0,
     githubOpenAt: null,
   };
 }
@@ -140,6 +142,12 @@ export function notePostgresSnapshot(elapsedMs: number): void {
   const span = storage.getStore();
   if (!span) return;
   span.postgresSnapshotMs += elapsedMs;
+}
+
+export function noteFreshness(elapsedMs: number): void {
+  const span = storage.getStore();
+  if (!span) return;
+  span.freshnessMs += elapsedMs;
 }
 
 export function notePostgresSql(elapsedMs: number): void {

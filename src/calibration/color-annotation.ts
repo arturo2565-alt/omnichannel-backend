@@ -752,7 +752,7 @@ export class ColorGithub implements ColorFiles {
     if (!response.ok) throw new ColorError('rejected');
     const payload = await response.json() as { commit?: { sha?: string } };
     if (!payload.commit?.sha) throw new ColorError('rejected');
-    clearCalibrationReadCache();
+    clearCalibrationReadCache('color');
     return payload.commit.sha;
   }
 

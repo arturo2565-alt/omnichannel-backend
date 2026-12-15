@@ -398,7 +398,7 @@ export class InternalDamageGithub implements InternalDamageFiles {
     if (!response.ok) throw new InternalDamageError('rejected');
     const payload = await response.json() as { commit?: { sha?: string } };
     if (!payload.commit?.sha) throw new InternalDamageError('rejected');
-    clearCalibrationReadCache();
+    clearCalibrationReadCache('internal_damage');
     return payload.commit.sha;
   }
 

@@ -958,7 +958,7 @@ export class SeverityGithub implements SeverityFiles {
     if (!response.ok) throw new SeverityError('rejected');
     const payload = await response.json() as { commit?: { sha?: string } };
     if (!payload.commit?.sha) throw new SeverityError('rejected');
-    clearCalibrationReadCache();
+    clearCalibrationReadCache('severity');
     return payload.commit.sha;
   }
 

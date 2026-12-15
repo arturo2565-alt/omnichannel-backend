@@ -1,6 +1,7 @@
 import { migrationUsesSsl, redactDatabaseUrl } from '../../config/db-synchronize';
 import type { CalibrationArchive } from '../calibration-query';
 import {
+  noteFreshness,
   notePhotoSign,
   notePostgresConnect,
   notePostgresCoverage,
@@ -13,6 +14,7 @@ import {
   resolveCalibrationStores,
   type SqlRunner,
 } from './calibration-relational';
+import { markHumanCursor, readFreshnessState, selectPrivateRead } from './calibration-read-freshness';
 import {
   archiveFromHumanSnapshot,
   captureCentroResponse,
@@ -309,6 +311,88 @@ export async function openCertifiedPostgresArchive(
         return signed;
       });
     });
+  } finally {
+    await client.end().catch(() => undefined);
+  }
+}
+
+export async function openPrivateCalibrationRead(env: NodeJS.ProcessEnv): Promise<
+  | { serve: 'postgres'; reason: 'fresh' | 'reconciled'; archive: CalibrationArchive }
+  | { serve: 'github'; reason: string; archive: null }
+> {
+  const started = Date.now();
+  assertShadowConnection(env, String(env.DATABASE_URL ?? ''));
+  const { fetchPrivatePhoto, readCalibrationRepositoryRevision, signAuthenticatedDelivery } = await import('../calibration-query-source.js');
+  const { Client } = await import('pg');
+  const url = String(env.DATABASE_URL ?? '');
+  const client = new Client({
+    connectionString: url,
+    ssl: migrationUsesSsl(url, env.DATABASE_SSL) ? { rejectUnauthorized: false } : false,
+  });
+  try {
+    const connectStarted = Date.now();
+    await client.connect();
+    notePostgresConnect(Date.now() - connectStarted);
+  } catch {
+    noteFreshness(Date.now() - started);
+    return { serve: 'github', reason: 'unavailable', archive: null };
+  }
+  const db: SqlRunner = {
+    query: async (sql, params) => {
+      const queryStarted = Date.now();
+      try {
+        const result = await client.query(sql, params ? [...params] : []);
+        return result.rows;
+      } finally {
+        notePostgresSql(Date.now() - queryStarted);
+      }
+    },
+  };
+  try {
+    let revision: string | null = null;
+    const decision = await selectPrivateRead({
+      load: () => readFreshnessState(db),
+      readRevision: async () => {
+        const revisionStarted = Date.now();
+        try {
+          revision = String(await readCalibrationRepositoryRevision(env)).trim().toLowerCase();
+          return revision;
+        } finally {
+          notePostgresRevision(Date.now() - revisionStarted);
+        }
+      },
+      evaluate: async () => {
+        const coverageStarted = Date.now();
+        try {
+          return await evaluatePostgresCoverage(db, revision);
+        } finally {
+          notePostgresCoverage(Date.now() - coverageStarted);
+        }
+      },
+      markHuman: (input) => markHumanCursor(db, input),
+    });
+    noteFreshness(Date.now() - started);
+    if (decision.serve !== 'postgres') return { serve: 'github', reason: decision.reason, archive: null };
+    const snapshotStarted = Date.now();
+    let snapshot: Awaited<ReturnType<typeof loadHumanReadSnapshot>>;
+    try {
+      snapshot = await loadHumanReadSnapshot(db);
+    } catch {
+      return { serve: 'github', reason: 'unavailable', archive: null };
+    }
+    notePostgresSnapshot(Date.now() - snapshotStarted);
+    return {
+      serve: 'postgres',
+      reason: decision.reason === 'fresh' ? 'fresh' : 'reconciled',
+      archive: archiveFromHumanSnapshot(snapshot, (locator) => {
+        const signStarted = Date.now();
+        return fetchPrivatePhoto(locator, fetch, (item) => {
+          const signed = signAuthenticatedDelivery(env, item);
+          notePhotoSign(Date.now() - signStarted);
+          return signed;
+        });
+      }),
+    };
   } finally {
     await client.end().catch(() => undefined);
   }

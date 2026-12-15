@@ -276,7 +276,7 @@ class InterventionGithub implements InterventionFiles {
     if (!response.ok) throw new InterventionError('rejected');
     const payload = await response.json() as { commit?: { sha?: string } };
     if (!payload.commit?.sha) throw new InterventionError('rejected');
-    clearCalibrationReadCache();
+    clearCalibrationReadCache('intervention');
     return payload.commit.sha;
   }
 

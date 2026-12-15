@@ -12,9 +12,19 @@ const stored = new Map<string, Entry>();
 const flying = new Map<string, Promise<string | null>>();
 let generation = 0;
 
-export function clearCalibrationReadCache(): void {
+let freshnessInvalidator: ((writer: string) => Promise<void>) | null = null;
+
+/** El proceso que escribe en GitHub avisa a las demás réplicas. Sin registro, solo se vacía esta memoria. */
+export function registerFreshnessInvalidator(invalidate: ((writer: string) => Promise<void>) | null): void {
+  freshnessInvalidator = invalidate;
+}
+
+export function clearCalibrationReadCache(writer = 'github'): void {
   generation += 1;
   stored.clear();
+  const invalidate = freshnessInvalidator;
+  if (!invalidate) return;
+  void invalidate(writer).catch(() => undefined);
 }
 
 export async function readCalibrationCached(
