@@ -104,6 +104,11 @@ function memory(failSql = '', once = false) {
         const row = book.cases.get(String(params[0]));
         return row ? [row] : [];
       }
+      if (sql.includes('UPDATE calibration_v2.v2_photo')) {
+        const row = book.photos.find((item) => item.subject_id === params[0] && item.photo_id === params[1] && item.content_sha256 === params[3]);
+        if (row) row.storage_status = params[2];
+        return [];
+      }
       if (sql.includes('UPDATE calibration_v2.v2_case')) {
         const row = book.cases.get(String(params[0]));
         if (row) row.archive_status = params[1];

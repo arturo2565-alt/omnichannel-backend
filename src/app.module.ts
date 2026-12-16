@@ -11,6 +11,7 @@ import { MessagingQueueModule } from './messaging-queue/messaging-queue.module';
 import { DashboardModule } from './dashboard/dashboard.module';
 import { CalibrationQueryModule } from './calibration/calibration-query.module';
 import { CalibrationV2ReadModule } from './calibration/v2/calibration-v2-read.module';
+import { CalibrationV2IngestModule } from './calibration/v2/calibration-v2-ingest.module';
 import { EvidenceReviewModule } from './calibration/evidence-review.module';
 import { SeverityReviewModule } from './calibration/severity-review.module';
 import { ColorReviewModule } from './calibration/color-review.module';
@@ -79,6 +80,7 @@ assertRemoteSynchronizeAllowed(
     DashboardModule,
     CalibrationQueryModule,
     CalibrationV2ReadModule,
+    CalibrationV2IngestModule,
     EvidenceReviewModule,
     SeverityReviewModule,
     ColorReviewModule,

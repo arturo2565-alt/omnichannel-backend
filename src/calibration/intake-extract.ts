@@ -1092,7 +1092,7 @@ function readLines(text: string, gaps: string[], notes: string[]): IntakeLine[] 
     if (price?.kind === 'amount' && current.priceMxn == null) current.priceMxn = price.amount;
   }
   close();
-  const complete: IntakeLine[] = [];
+  const complete: Array<IntakeLine & { statement: string }> = [];
   for (const block of blocks) {
     if (block.cents) {
       gaps.push('precio_no_entero');
@@ -1133,6 +1133,7 @@ function readLines(text: string, gaps: string[], notes: string[]): IntakeLine[] 
         zoneViability: 'unknown',
         zoneOriginalSeverity: null,
         zoneAuthorizedTreatment: null,
+        statement: fold(block.raw),
       });
     }
   }
@@ -1161,28 +1162,32 @@ function pricedLabel(line: string): string | 'ambiguous' | null {
   return cutPart(head);
 }
 
-function dedupeLines(lines: IntakeLine[], gaps: string[], notes: string[]): IntakeLine[] {
-  const kept: IntakeLine[] = [];
+function dedupeLines(lines: Array<IntakeLine & { statement?: string }>, gaps: string[], notes: string[]): IntakeLine[] {
+  const kept: Array<IntakeLine & { statement?: string }> = [];
   const index = new Map<string, number>();
+  const keyOf = (line: IntakeLine) => `${fold(line.part)}|${line.treatment}|${line.charge}`;
   for (const line of lines) {
-    const key = `${fold(line.part)}|${line.treatment}|${line.charge}`;
+    const key = keyOf(line);
     const prior = index.get(key);
     if (prior == null) {
       index.set(key, kept.length);
       kept.push(line);
       continue;
     }
-    if (kept[prior].priceMxn === line.priceMxn) {
+    const sameStatement = Boolean(line.statement) && kept[prior].statement === line.statement;
+    if (kept[prior].priceMxn === line.priceMxn && sameStatement) {
       notes.push(`El importe de ${line.part} ya estaba contado. No se suma dos veces.`);
       continue;
     }
     gaps.push('importe_duplicado');
-    notes.push(`Hay dos importes distintos para ${line.part}. Corrige la partida antes de registrar.`);
+    notes.push(kept[prior].priceMxn === line.priceMxn
+      ? `No se pudo demostrar que ${line.part} sea la misma partida. Queda pendiente.`
+      : `Hay dos importes distintos para ${line.part}. Corrige la partida antes de registrar.`);
     kept.splice(prior, 1);
     index.clear();
-    kept.forEach((item, position) => index.set(`${fold(item.part)}|${item.treatment}|${item.charge}`, position));
+    kept.forEach((item, position) => index.set(keyOf(item), position));
   }
-  return kept;
+  return kept.map(({ statement: _statement, ...line }) => line);
 }
 
 function readTotal(text: string): { value: number | null; conflict: boolean; cents: boolean } {

@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { confirmArchiveChecksum } from '../calibration-engine';
 import { validateCalibrationImage } from '../calibration-image-archive.service';
+import type { CloudinaryGateway, CloudinaryReceipt } from '../calibration-cloudinary-archive';
 import { extractHumanIntake, readQuotedJoints } from '../intake-extract';
-import { auditQuoteMoney, interpretSemanticProposal, type SemanticReading } from '../intake-semantic';
+import { auditQuoteMoney, interpretSemanticProposal, semanticPayload, type SemanticReading } from '../intake-semantic';
 import type { SqlRunner } from '../relational/calibration-relational';
 
 /**
@@ -79,10 +81,16 @@ export type V2Preparation = {
   modelAuthority: false;
 };
 
+export const V2_PHOTO_PREFIX = 'pegazuz_calibration_v2';
+
 export type V2PhotoGateway = {
-  upload(input: { publicId: string; bytes: Buffer }): Promise<{ publicId: string; bytes: Buffer }>;
+  upload(input: { publicId: string; bytes: Buffer }): Promise<{ publicId: string; type?: string; resourceType?: string }>;
   download(publicId: string): Promise<Buffer>;
+  list?(): Promise<string[]>;
+  remove?(publicId: string): Promise<void>;
 };
+
+export type V2PhotoStore = V2PhotoGateway | CloudinaryGateway;
 
 type StoredCase = {
   subjectId: string;
@@ -183,8 +191,10 @@ export function prepareV2Intake(text: string, proposal: unknown | null = null, p
   const channel = channelFromJoints
     ? (photoCount > 0 ? 'af' : 'rq')
     : (draft.channel === 'af' || draft.channel === 'rq' || draft.channel === 'cq' ? draft.channel : 'rq');
-  const lines = draft.lines.flatMap((line) => {
-    const evidence = citationFor(text, line.priceMxn);
+  const cited = assignEvidence(text, draft.lines);
+  const lines = draft.lines.flatMap((line, index) => {
+    const evidence = cited[index] ?? '';
+    if (/^(descuento|bonificacion|anticipo|enganche)$/i.test(foldText(line.part))) return [];
     if (/^\s*(descuento|bonificacion|anticipo|enganche)\b/i.test(evidence)) return [];
     if (jointEvidence.has(evidence)) return [];
     return [{
@@ -234,6 +244,7 @@ export function prepareV2Intake(text: string, proposal: unknown | null = null, p
     jointPrices: money.jointPrices,
     joints,
     conditionMxn,
+    proposal: proposalMark(proposal),
   };
   return {
     disposition: ready ? 'listo_para_revision' : 'requiere_correccion',
@@ -261,11 +272,51 @@ export function prepareV2Intake(text: string, proposal: unknown | null = null, p
   };
 }
 
-function citationFor(text: string, price: number): string {
-  const plain = String(price);
-  const grouped = price.toLocaleString('en-US');
-  const hit = text.split('\n').map((line) => line.trim()).find((line) => line.includes(plain) || line.includes(grouped));
-  return hit ?? '';
+function proposalMark(proposal: unknown): string {
+  const payload = semanticPayload(proposal);
+  if (payload == null) return 'none';
+  return sha256(JSON.stringify(payload));
+}
+
+function foldText(value: string): string {
+  return value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+}
+
+function assignEvidence(text: string, lines: ReadonlyArray<{ part: string; priceMxn: number }>): string[] {
+  const rows = text.split('\n').map((line) => line.trim());
+  const used = new Set<number>();
+  return lines.map((line) => {
+    const needles = [String(line.priceMxn), line.priceMxn.toLocaleString('en-US')];
+    const parts = foldText(line.part).split(/[^a-z0-9]+/).filter((token) => token.length > 3);
+    const index = rows.findIndex((row, position) => {
+      if (!row || used.has(position) || /^(?:total|descuento|bonificacion|anticipo|enganche)\b/i.test(row)) return false;
+      if (!needles.some((needle) => row.includes(needle))) return false;
+      const folded = foldText(row);
+      return parts.every((token) => folded.includes(token));
+    });
+    if (index < 0) return '';
+    used.add(index);
+    return rows[index].replace(/^[\s\-*•]+/, '');
+  });
+}
+
+export function syntheticPhotoPublicId(subjectId: string, photoId: string, contentSha256: string): string | null {
+  if (!/^(AF|RQ|CQ)-(\d{6})$/.test(subjectId) || Number(subjectId.slice(3)) < V2_SYNTHETIC_FLOOR) return null;
+  if (!/^IMG-\d{6}$/.test(photoId) || !/^[a-f0-9]{64}$/.test(contentSha256)) return null;
+  const publicId = `${V2_PHOTO_PREFIX}/${subjectId}/${photoId}/${contentSha256.slice(0, 32)}`;
+  return syntheticPhotoPublicIdAllowed(publicId, subjectId) ? publicId : null;
+}
+
+export function syntheticPhotoPublicIdAllowed(publicId: string, subjectId: string): boolean {
+  if (publicId.includes('://') || publicId.includes('..') || publicId.includes('pegazuz_calibration/')) return false;
+  if (publicId.startsWith('pegazuz_calibration_evidence/')) return false;
+  return new RegExp(`^${V2_PHOTO_PREFIX}/${subjectId}/IMG-\\d{6}/[a-f0-9]{32}$`).test(publicId);
+}
+
+export function requiredPhotosFromKey(sourceCaseKey: string, channel: 'af' | 'rq' | 'cq'): number {
+  const match = /:p(\d+)$/.exec(sourceCaseKey);
+  if (match) return Number(match[1]);
+  return channel === 'af' ? 1 : 0;
 }
 
 export function archiveStatusOf(input: {
@@ -455,44 +506,58 @@ async function commitUnlocked(db: SqlRunner, input: {
   }
 }
 
-export async function archiveV2Photo(db: SqlRunner, gateway: V2PhotoGateway, input: {
+export async function archiveV2Photo(db: SqlRunner, gateway: V2PhotoStore, input: {
   subjectId: string;
   photoId: string;
   bytes: Buffer;
 }): Promise<{ storageStatus: 'verified' | 'failed'; sha256: string; archiveStatus: string }> {
-  let checked: { sha256: string };
+  let checked: { sha256: string; format: 'jpg' | 'png' | 'webp' };
   try {
     checked = validateCalibrationImage(input.bytes);
   } catch {
     return { storageStatus: 'failed', sha256: '', archiveStatus: 'incomplete' };
   }
-  let verified = false;
-  try {
-    const uploaded = await gateway.upload({ publicId: `v2/${input.subjectId}/${input.photoId}`, bytes: input.bytes });
-    const downloaded = await gateway.download(uploaded.publicId);
-    verified = sha256(downloaded) === checked.sha256;
-  } catch {
-    verified = false;
-  }
+  const publicId = syntheticPhotoPublicId(input.subjectId, input.photoId, checked.sha256);
+  if (!publicId) return { storageStatus: 'failed', sha256: checked.sha256, archiveStatus: 'incomplete' };
+  const verified = await verifySyntheticBytes(gateway, publicId, input.bytes, checked);
   const storageStatus = verified ? 'verified' : 'failed';
   await db.query('BEGIN');
   try {
-    const caseRow = await db.query<Array<{ subject_id: string; channel: 'af' | 'rq' | 'cq' }>>(
-      `SELECT subject_id, channel FROM calibration_v2.v2_case WHERE subject_id = $1 AND provenance = 'synthetic'`,
+    const caseRow = await db.query<Array<{ subject_id: string; channel: 'af' | 'rq' | 'cq'; source_case_key: string }>>(
+      `SELECT subject_id, channel, source_case_key FROM calibration_v2.v2_case WHERE subject_id = $1 AND provenance = 'synthetic'`,
       [input.subjectId],
     );
     if (caseRow.length !== 1) throw new Error('calibration v2: la fotografía no tiene expediente.');
-    await db.query(
-      `INSERT INTO calibration_v2.v2_photo (subject_id, photo_id, content_sha256, storage_status) VALUES ($1, $2, $3, $4)`,
-      [input.subjectId, input.photoId, checked.sha256, storageStatus],
-    );
-    const photos = await db.query<Array<{ storage_status: string }>>(
-      `SELECT storage_status FROM calibration_v2.v2_photo WHERE subject_id = $1`,
+    const photos = await db.query<Array<{ photo_id: string; content_sha256: string; storage_status: string }>>(
+      `SELECT photo_id, content_sha256, storage_status FROM calibration_v2.v2_photo WHERE subject_id = $1`,
       [input.subjectId],
     );
+    const existing = photos.find((photo) => photo.photo_id === input.photoId);
+    if (existing && existing.content_sha256 !== checked.sha256) {
+      const archiveStatus = archiveStatusOf({
+        channel: caseRow[0].channel,
+        requiredPhotos: requiredPhotosFromKey(caseRow[0].source_case_key, caseRow[0].channel),
+        photos: photos.map((photo) => ({ storageStatus: photo.storage_status })),
+      });
+      await db.query('COMMIT');
+      return { storageStatus: 'failed', sha256: checked.sha256, archiveStatus };
+    }
+    if (existing) existing.storage_status = storageStatus;
+    else photos.push({ photo_id: input.photoId, content_sha256: checked.sha256, storage_status: storageStatus });
+    if (existing) {
+      await db.query(
+        `UPDATE calibration_v2.v2_photo SET storage_status = $3 WHERE subject_id = $1 AND photo_id = $2 AND content_sha256 = $4`,
+        [input.subjectId, input.photoId, storageStatus, checked.sha256],
+      );
+    } else {
+      await db.query(
+        `INSERT INTO calibration_v2.v2_photo (subject_id, photo_id, content_sha256, storage_status) VALUES ($1, $2, $3, $4)`,
+        [input.subjectId, input.photoId, checked.sha256, storageStatus],
+      );
+    }
     const archiveStatus = archiveStatusOf({
       channel: caseRow[0].channel,
-      requiredPhotos: caseRow[0].channel === 'af' ? 1 : 0,
+      requiredPhotos: requiredPhotosFromKey(caseRow[0].source_case_key, caseRow[0].channel),
       photos: photos.map((photo) => ({ storageStatus: photo.storage_status })),
     });
     await db.query(
@@ -505,6 +570,57 @@ export async function archiveV2Photo(db: SqlRunner, gateway: V2PhotoGateway, inp
     await db.query('ROLLBACK').catch(() => undefined);
     throw err;
   }
+}
+
+function authenticatedStore(gateway: V2PhotoStore): gateway is CloudinaryGateway {
+  return typeof (gateway as CloudinaryGateway).uploadAuthenticated === 'function';
+}
+
+async function verifySyntheticBytes(
+  gateway: V2PhotoStore,
+  publicId: string,
+  bytes: Buffer,
+  checked: { sha256: string; format: 'jpg' | 'png' | 'webp' },
+): Promise<boolean> {
+  try {
+    if (authenticatedStore(gateway)) {
+      let receipt: CloudinaryReceipt | null = null;
+      try {
+        receipt = await gateway.uploadAuthenticated({ publicId, bytes });
+      } catch {
+        receipt = null;
+      }
+      if (receipt && !receiptAccepted(receipt, publicId, bytes.length, checked.format)) return false;
+      const downloaded = await gateway.downloadAuthenticated({
+        publicId,
+        format: checked.format,
+        ...(receipt ? { version: receipt.version } : {}),
+      });
+      return confirmArchiveChecksum(checked.sha256, sha256(downloaded));
+    }
+    const uploaded = await gateway.upload({ publicId, bytes });
+    if (uploaded.publicId !== publicId) return false;
+    if (uploaded.type != null && uploaded.type !== 'authenticated') return false;
+    if (uploaded.resourceType != null && uploaded.resourceType !== 'image') return false;
+    const downloaded = await gateway.download(publicId);
+    return confirmArchiveChecksum(checked.sha256, sha256(downloaded));
+  } catch {
+    return false;
+  }
+}
+
+function receiptAccepted(receipt: CloudinaryReceipt, publicId: string, size: number, format: string): boolean {
+  const formatMatches = receipt.format === format || (format === 'jpg' && receipt.format === 'jpeg');
+  return Boolean(receipt.assetId)
+    && receipt.publicId === publicId
+    && syntheticPhotoPublicIdAllowed(receipt.publicId, publicId.split('/')[1] ?? '')
+    && receipt.type === 'authenticated'
+    && receipt.resourceType === 'image'
+    && receipt.bytes === size
+    && Number.isInteger(receipt.version)
+    && receipt.version > 0
+    && formatMatches
+    && !receipt.publicId.includes('://');
 }
 
 export async function readV2Case(db: SqlRunner, subjectId: string): Promise<StoredCase | null> {
@@ -774,11 +890,14 @@ export async function recoverV2Orphans(
   store: { list(): Promise<string[]>; remove(publicId: string): Promise<void> },
 ): Promise<string[]> {
   const stored = await store.list();
-  const rows = await db.query<Array<{ subject_id: string; photo_id: string }>>(
-    `SELECT subject_id, photo_id FROM calibration_v2.v2_photo`,
+  const rows = await db.query<Array<{ subject_id: string; photo_id: string; content_sha256: string }>>(
+    `SELECT subject_id, photo_id, content_sha256 FROM calibration_v2.v2_photo`,
   );
-  const referenced = new Set(rows.map((row) => `v2/${row.subject_id}/${row.photo_id}`));
-  const orphans = stored.filter((publicId) => !referenced.has(publicId));
+  const referenced = new Set(rows.flatMap((row) => {
+    const publicId = syntheticPhotoPublicId(row.subject_id, row.photo_id, row.content_sha256);
+    return publicId ? [publicId] : [];
+  }));
+  const orphans = stored.filter((publicId) => publicId.startsWith(`${V2_PHOTO_PREFIX}/`) && !referenced.has(publicId));
   for (const publicId of orphans) await store.remove(publicId);
   return orphans;
 }

@@ -336,11 +336,11 @@ export function interpretSemanticProposal(value: unknown, source: string): Seman
   const gaps: string[] = [];
   const notes: string[] = [];
   const unsupported = { claims: 0, links: 0 };
-  const built: IntakeLine[] = [];
+  const built: Array<IntakeLine & { statement?: string }> = [];
   for (const item of root.lines) {
     const line = readLine(item, source, unsupported, notes);
     if (line === 'reject') return empty;
-    if (line) built.push(line);
+    if (line) built.push({ ...line, statement: fold(typeof item === 'object' && item && 'evidence' in item ? String((item as { evidence?: unknown }).evidence ?? '') : '') });
   }
   const conditions: string[] = [];
   for (const item of root.conditions) {
@@ -883,8 +883,8 @@ function readViability(value: unknown, evidence: string): IntakeViability | 'abs
   return 'absent';
 }
 
-function dedupeLines(lines: IntakeLine[], gaps: string[], notes: string[]): IntakeLine[] {
-  const kept: IntakeLine[] = [];
+function dedupeLines(lines: Array<IntakeLine & { statement?: string }>, gaps: string[], notes: string[]): IntakeLine[] {
+  const kept: Array<IntakeLine & { statement?: string }> = [];
   const index = new Map<string, number>();
   for (const line of lines) {
     const key = lineKey(line);
@@ -894,17 +894,20 @@ function dedupeLines(lines: IntakeLine[], gaps: string[], notes: string[]): Inta
       kept.push(line);
       continue;
     }
-    if (kept[prior].priceMxn === line.priceMxn) {
+    const sameStatement = Boolean(line.statement) && kept[prior].statement === line.statement;
+    if (kept[prior].priceMxn === line.priceMxn && sameStatement) {
       notes.push(`El importe de ${line.part} ya estaba contado. No se suma dos veces.`);
       continue;
     }
     gaps.push('importe_duplicado');
-    notes.push(`Hay dos importes distintos para ${line.part}. Corrige la partida antes de registrar.`);
+    notes.push(kept[prior].priceMxn === line.priceMxn
+      ? `No se pudo demostrar que ${line.part} sea la misma partida. Queda pendiente.`
+      : `Hay dos importes distintos para ${line.part}. Corrige la partida antes de registrar.`);
     kept.splice(prior, 1);
     index.clear();
     kept.forEach((item, itemIndex) => index.set(lineKey(item), itemIndex));
   }
-  return kept;
+  return kept.map(({ statement: _statement, ...line }) => line);
 }
 
 export type QuoteMoneyAudit = {

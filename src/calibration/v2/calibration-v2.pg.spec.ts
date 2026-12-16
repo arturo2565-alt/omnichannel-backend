@@ -377,17 +377,17 @@ describePg('PostgreSQL real desechable', () => {
       }, { subjectId: 'AF-800050', photoId: 'IMG-000002', bytes: minimalDecodablePng([9, 9, 9]) });
       expect(broken.archiveStatus).toBe('incomplete');
 
-      stored.set('v2/AF-800050/IMG-000009', Buffer.from('huerfano'));
+      stored.set('pegazuz_calibration_v2/AF-800050/IMG-000009/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', Buffer.from('huerfano'));
       await db.query(`ALTER TABLE calibration_v2.v2_photo ADD CONSTRAINT v2c_photo_fail CHECK (photo_id <> 'IMG-000009')`);
       await expect(archiveV2Photo(runner(db), gateway, {
         subjectId: 'AF-800050',
         photoId: 'IMG-000009',
         bytes: minimalDecodablePng([4, 5, 6]),
       })).rejects.toThrow();
-      expect(stored.has('v2/AF-800050/IMG-000009')).toBe(true);
+      expect(stored.has('pegazuz_calibration_v2/AF-800050/IMG-000009/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')).toBe(true);
       const recovered = await recoverV2Orphans(runner(db), gateway);
-      expect(recovered).toContain('v2/AF-800050/IMG-000009');
-      expect(stored.has('v2/AF-800050/IMG-000009')).toBe(false);
+      expect(recovered).toContain('pegazuz_calibration_v2/AF-800050/IMG-000009/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+      expect(stored.has('pegazuz_calibration_v2/AF-800050/IMG-000009/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')).toBe(false);
       const kept = await db.query(`SELECT photo_id FROM calibration_v2.v2_photo WHERE subject_id = 'AF-800050' ORDER BY photo_id`);
       expect(kept.rows.map((item) => item.photo_id)).toEqual(['IMG-000001', 'IMG-000002']);
     } finally {
