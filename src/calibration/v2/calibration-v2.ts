@@ -352,9 +352,9 @@ async function commitUnlocked(db: SqlRunner, input: {
   const provenance = input.provenance ?? 'synthetic';
   assertV2Subject(input.subjectId, provenance, input.sourceCaseKey, input.heritageIds ?? []);
   let sqlOps = 0;
-  const query = async (sql: string, params?: readonly unknown[]) => {
+  const query = async <T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): Promise<T> => {
     sqlOps += 1;
-    return db.query(sql, params);
+    return db.query<T>(sql, params);
   };
   if (input.preparation.modelAuthority !== false) {
     throw new Error('calibration v2: una inferencia no recibe autoridad humana.');
