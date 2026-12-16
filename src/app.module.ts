@@ -10,6 +10,7 @@ import { TallerModule } from './taller/taller.module';
 import { MessagingQueueModule } from './messaging-queue/messaging-queue.module';
 import { DashboardModule } from './dashboard/dashboard.module';
 import { CalibrationQueryModule } from './calibration/calibration-query.module';
+import { CalibrationV2ReadModule } from './calibration/v2/calibration-v2-read.module';
 import { EvidenceReviewModule } from './calibration/evidence-review.module';
 import { SeverityReviewModule } from './calibration/severity-review.module';
 import { ColorReviewModule } from './calibration/color-review.module';
@@ -77,6 +78,7 @@ assertRemoteSynchronizeAllowed(
     MessagingQueueModule,
     DashboardModule,
     CalibrationQueryModule,
+    CalibrationV2ReadModule,
     EvidenceReviewModule,
     SeverityReviewModule,
     ColorReviewModule,
