@@ -1,0 +1,19 @@
+# Pruebas locales de Calibration V2. No migra, no publica y no abre escritura humana.
+# El motor PostgreSQL 18 se certifica aparte, con un clúster desechable.
+name: Calibration V2
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Contrato V2 sin base de staging
+        run: npx jest src/calibration/v2/calibration-v2.spec.ts src/calibration/v2/calibration-v2-install.spec.ts --runInBand --forceExit
