@@ -1445,3 +1445,62 @@ function unique(values: string[]): string[] {
 function fold(value: string): string {
   return value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
 }
+
+export function catalogPartsIn(text: string): string[] {
+  const folded = fold(text);
+  const taken: Array<[number, number, string]> = [];
+  for (const part of PARTS) {
+    const pattern = new RegExp(`(?:^|\\s)(${part})(?=$|[\\s,.;:])`, 'g');
+    for (const match of folded.matchAll(pattern)) {
+      const start = (match.index ?? 0) + match[0].lastIndexOf(part);
+      const end = start + part.length;
+      if (taken.some(([from, to]) => start < to && end > from)) continue;
+      taken.push([start, end, part]);
+    }
+  }
+  return taken.sort((left, right) => left[0] - right[0]).map((item) => item[2]);
+}
+
+export type QuotedJoint = {
+  evidence: string;
+  priceMxn: number;
+  treatment: IntakeTreatment | null;
+  parts: string[];
+};
+
+export function readQuotedJoints(text: string): { joints: QuotedJoint[]; incomplete: number } {
+  const joints: QuotedJoint[] = [];
+  let incomplete = 0;
+  let heading: IntakeTreatment | null = null;
+  for (const raw of text.split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    const headingRead = headingTreatment(line);
+    if (headingRead === 'clear') {
+      heading = null;
+      continue;
+    }
+    if (headingRead) {
+      heading = headingRead;
+      continue;
+    }
+    const money = readMoney(line);
+    if (money?.kind !== 'amount') continue;
+    const parts = catalogPartsIn(line);
+    const folded = fold(line.split('$')[0] ?? '')
+      .replace(/reparacion y pintura|montaje y pintura|restauracion y pintura|sustitucion y pintura|reemplazo y pintura/g, ' ');
+    const joined = /\sy\s/.test(folded) || /\b(?:ambas|conjunto|global|paquete)\b/.test(folded);
+    if (!joined) continue;
+    if (parts.length >= 2) {
+      joints.push({
+        evidence: line.replace(/^[\s\-*•]+/, ''),
+        priceMxn: money.amount,
+        treatment: treatmentOf(line) ?? heading,
+        parts,
+      });
+      continue;
+    }
+    incomplete += 1;
+  }
+  return { joints, incomplete };
+}
