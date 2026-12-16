@@ -20,6 +20,9 @@ import {
 
 jest.setTimeout(30_000);
 
+/** GitHub no tiene este socket. PEGAZUZ_V2_PG=1 enciende la certificación local. */
+const describePg = process.env.PEGAZUZ_V2_PG === '1' ? describe : describe.skip;
+
 const database = 'pegazuz_v2c';
 const port = process.env.PEGAZUZ_V2_PG_PORT ?? '55434';
 const pgHost = process.env.PEGAZUZ_V2_PG_HOST ?? '/tmp/pegazuz-v2d-pg18';
@@ -81,7 +84,7 @@ function percentile(values: number[], ratio: number): number {
 
 const paint = 'Baño de pintura exterior\nTotal: $4,500';
 
-describe('PostgreSQL real desechable', () => {
+describePg('PostgreSQL real desechable', () => {
   const admin = client();
 
   beforeAll(async () => {
